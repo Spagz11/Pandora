@@ -2,7 +2,7 @@ import { Application } from 'pixi.js';
 import { TILE } from './game/constants';
 import { BUILDINGS } from './game/defs';
 import { hasSave, loadGame, saveGame } from './game/save';
-import { advance } from './game/sim';
+import { advance, type SimEvents } from './game/sim';
 import { buildingById, colonistById, newGame, type GameState, type Target } from './game/state';
 import { Input } from './render/input';
 import { View } from './render/view';
@@ -25,9 +25,11 @@ async function boot() {
   let state: GameState = newGame(Math.floor(Math.random() * 1e9));
   view.setState(state);
 
-  const events = {
+  const events: SimEvents = {
     bubble: (t: Target, text: string, tone?: 'info' | 'good' | 'warn' | 'bad') => view.bubble(t, text, tone),
     logged: (e: import('./game/state').LogEntry, pause: boolean) => hud.onLog(e, pause),
+    request: (m) => hud.onRequest(m),
+    shot: (x1, y1, x2, y2, hit) => view.shot(x1, y1, x2, y2, hit),
   };
 
   const api: GameApi = {
@@ -36,6 +38,7 @@ async function boot() {
     },
     view,
     input: null as unknown as Input,
+    events,
     follow: null,
     newColony() {
       state = newGame(Math.floor(Math.random() * 1e9));

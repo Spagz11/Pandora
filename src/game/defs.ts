@@ -1,4 +1,4 @@
-export type ResKey = 'steel' | 'timber' | 'food' | 'filters';
+export type ResKey = 'steel' | 'timber' | 'food' | 'filters' | 'samples';
 
 export interface BuildingDef {
   id: string;
@@ -26,6 +26,8 @@ export interface BuildingDef {
   light?: number;
   /** Supplies are stored and handed out here. */
   storage?: boolean;
+  /** Radio relay range in tiles. */
+  radio?: number;
   buildable: boolean;
   category: 'Life support' | 'Power' | 'Production' | 'Structure';
   desc: string;
@@ -72,6 +74,16 @@ export const BUILDINGS: Record<string, BuildingDef> = {
     sealed: true, slots: 2, light: 2, buildable: true, category: 'Production',
     desc: 'Turns 1 steel into 2 exopack filters. Needs power and workers.',
   },
+  helipad: {
+    id: 'helipad', name: 'Helipad', w: 3, h: 3, cost: {}, work: 0, power: 0, light: 3, radio: 45,
+    buildable: false, category: 'Structure',
+    desc: 'Home of the colony\'s Samson tiltrotor. Expedition teams board here. The base radio mast reaches 45 tiles.',
+  },
+  relay: {
+    id: 'relay', name: 'Radio relay', w: 1, h: 1, cost: { steel: 20 }, work: 90, power: -1, radio: 35, light: 1,
+    blocks: true, buildable: true, category: 'Structure',
+    desc: 'Extends radio contact with field teams by 35 tiles around it. Needs power.',
+  },
   storage: {
     id: 'storage', name: 'Supply depot', w: 2, h: 2, cost: { timber: 20 }, work: 60, power: 0, storage: true,
     buildable: true, category: 'Structure',
@@ -90,7 +102,7 @@ export const BUILDINGS: Record<string, BuildingDef> = {
 };
 
 export const BUILD_ORDER = [
-  'habitat', 'scrubber', 'hydroponics', 'workshop', 'generator', 'solar', 'battery', 'storage', 'floodlight', 'fence',
+  'habitat', 'scrubber', 'hydroponics', 'workshop', 'generator', 'solar', 'battery', 'storage', 'relay', 'floodlight', 'fence',
 ];
 
 export type Skill = 'construction' | 'botany' | 'crafting' | 'forestry' | 'shooting' | 'medicine' | 'science';
@@ -138,6 +150,8 @@ export interface TraitDef {
   filter?: number;
   nightOwl?: boolean;
   botany?: number;
+  /** Added to a mission leader's threat tolerance. */
+  nerve?: number;
 }
 
 export const TRAITS: Record<string, TraitDef> = {
@@ -152,6 +166,8 @@ export const TRAITS: Record<string, TraitDef> = {
   greenthumb: { id: 'greenthumb', name: 'Green thumb', desc: 'Grows food 25% faster.', botany: 1.25 },
   junglelover: { id: 'junglelover', name: 'Jungle lover', desc: 'Happier when working outside the wire.' },
   claustrophobic: { id: 'claustrophobic', name: 'Claustrophobic', desc: 'Dislikes long stretches inside modules.' },
+  brave: { id: 'brave', name: 'Brave', desc: 'Keeps a mission going when others would turn back.', nerve: 20 },
+  cautious: { id: 'cautious', name: 'Cautious', desc: 'Calls a retreat at the first sign of danger.', nerve: -20 },
 };
 
 export const TRAIT_IDS = Object.keys(TRAITS);
@@ -161,4 +177,5 @@ export const TRAIT_CONFLICTS: [string, string][] = [
   ['optimist', 'pessimist'],
   ['ironlungs', 'heavybreather'],
   ['junglelover', 'claustrophobic'],
+  ['brave', 'cautious'],
 ];

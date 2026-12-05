@@ -1,10 +1,14 @@
 import { TILE } from '../game/constants';
 import { BUILD_ORDER, BUILDINGS, DEPTS, SKILLS, TRAITS, type ResKey } from '../game/defs';
 import { FLAVOR } from '../game/flavor';
-import { addLog, alive, assignJobs, computeAlerts, countBeds, workplaceGroups, FILTER_TARGET } from '../game/sim';
+import { addLog, alive, assignJobs, computeAlerts, countBeds, workplaceGroups, FILTER_TARGET, type SimEvents } from '../game/sim';
+import {
+  ACTIVE, activeMission, approveMission, availableForMission, baseDistance, canApprove, dangerLabel, denyMission, inRadio, MISSION_NAMES,
+  missionById, pendingRequests, recallMission, rewardText, samson, teamMembers, type MissionOrders,
+} from '../game/missions';
 import {
   buildingById, canPlace, clockString, colonistById, day, placeBuilding, removeBuilding, sunlight,
-  type Building, type Colonist, type GameState, type LogEntry, type Target,
+  type Building, type Colonist, type GameState, type LogEntry, type Mission, type Roe, type Target,
 } from '../game/state';
 import { idx, TERRAIN_NAMES, V, VEG_NAMES } from '../game/world';
 import type { Input } from '../render/input';
@@ -14,6 +18,7 @@ export interface GameApi {
   readonly state: GameState;
   view: View;
   input: Input;
+  events: SimEvents;
   follow: number | null;
   newColony(): void;
   save(): boolean;
@@ -22,7 +27,7 @@ export interface GameApi {
   centerOn(t: Target): void;
 }
 
-type Tab = 'build' | 'jobs' | 'colonists' | 'log' | 'menu';
+type Tab = 'build' | 'jobs' | 'missions' | 'colonists' | 'log' | 'menu';
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
 
@@ -49,6 +54,11 @@ export class Hud {
   private confirmKey = '';
   private lastHtml = new Map<string, string>();
   private toastTimer = 0;
+  /** Mission request being reviewed, with the overseer's draft orders. */
+  private review: number | null = null;
+  private draft: MissionOrders | null = null;
+  private reviewMsg = '';
+  private pausedBeforeReview = false;
 
   constructor(private api: GameApi) {
     this.root = document.getElementById('hud')!;
@@ -74,13 +84,14 @@ export class Hud {
       <nav class="tabbar">
         <button data-act="tab:build">Build</button>
         <button data-act="tab:jobs">Jobs</button>
+        <button data-act="tab:missions">Missions<span class="badge" id="h-badge"></span></button>
         <button data-act="tab:colonists">Colonists</button>
         <button data-act="tab:log">Log</button>
         <button data-act="tab:menu">Menu</button>
       </nav>
       <div class="title" id="h-title"></div>
       <div class="rotate">Turn your phone sideways to play</div>`;
-    for (const id of ['h-day', 'h-time', 'h-sun', 'h-speed', 'h-res', 'h-alerts', 'h-toast', 'h-insp', 'h-drawer', 'h-dtitle', 'h-dbody', 'h-mode', 'h-title'])
+    for (const id of ['h-day', 'h-time', 'h-sun', 'h-speed', 'h-res', 'h-alerts', 'h-toast', 'h-insp', 'h-drawer', 'h-dtitle', 'h-dbody', 'h-mode', 'h-title', 'h-badge'])
       this.el[id] = document.getElementById(id)!;
     this.root.addEventListener('click', this.onClick);
     this.root.addEventListener('pointerdown', () => {
@@ -138,11 +149,15 @@ export class Hud {
     if (this.tab === 'log') this.renderDrawer();
   }
 
-  toast(text: string, tone: string, paused = false): void {
-    this.set('h-toast', `<div class="t ${tone}"><span>${esc(text)}</span>${paused ? '<button data-act="resume">Resume</button>' : ''}</div>`, true);
+  toast(text: string, tone: string, paused = false, action = ''): void {
+    this.set('h-toast', `<div class="t ${tone}"><span>${esc(text)}</span>${action}${paused ? '<button data-act="resume">Resume</button>' : ''}</div>`, true);
     this.el['h-toast'].classList.add('show');
     clearTimeout(this.toastTimer);
-    if (!paused) this.toastTimer = window.setTimeout(() => this.el['h-toast'].classList.remove('show'), 4500);
+    if (!paused) this.toastTimer = window.setTimeout(() => this.el['h-toast'].classList.remove('show'), action ? 9000 : 4500);
+  }
+
+  onRequest(m: Mission): void {
+    this.toast(`Mission request: ${MISSION_NAMES[m.type]} to ${m.siteName}`, 'info', false, `<button class="primary" data-act="rv:open:${m.id}">Review</button>`);
   }
 
   select(t: Target | null): void {
@@ -209,6 +224,20 @@ export class Hud {
         st.paused = false;
         this.el['h-toast'].classList.remove('show');
         break;
+      case 'rv':
+        this.reviewAction(a1, a2);
+        break;
+      case 'mshow': {
+        const m = missionById(st, Number(a1));
+        if (m) this.showMission(m);
+        break;
+      }
+      case 'mrecall': {
+        const m = missionById(st, Number(a1));
+        if (m && !recallMission(st, m, this.api.events)) this.toast('No radio contact. They can’t hear you.', 'warn');
+        this.renderDrawer(true);
+        break;
+      }
       case 'tab':
         if (this.tab === a1) this.closeDrawer();
         else this.openDrawer(a1 as Tab);
@@ -415,6 +444,7 @@ export class Hud {
   }
 
   closeDrawer(): void {
+    this.endReview();
     this.tab = null;
     this.el['h-drawer'].classList.remove('show');
     for (const b of this.root.querySelectorAll('.tabbar button')) b.classList.remove('on');
@@ -423,7 +453,7 @@ export class Hud {
 
   private renderDrawer(force = false): void {
     if (!this.tab) return;
-    const titles: Record<Tab, string> = { build: 'Build', jobs: 'Jobs', colonists: 'Colonists', log: 'Colony log', menu: 'Menu' };
+    const titles: Record<Tab, string> = { build: 'Build', jobs: 'Jobs', missions: 'Missions', colonists: 'Colonists', log: 'Colony log', menu: 'Menu' };
     this.set('h-dtitle', titles[this.tab]);
     let html = '';
     switch (this.tab) {
@@ -432,6 +462,9 @@ export class Hud {
         break;
       case 'jobs':
         html = this.jobsHtml();
+        break;
+      case 'missions':
+        html = this.review !== null ? this.reviewHtml() : this.missionsHtml();
         break;
       case 'colonists':
         html = this.colonistsHtml();
@@ -490,7 +523,12 @@ export class Hud {
     }
     html += row('construction', 'Construction crew', 'Builds planned structures · construction', st.jobs.construction, people.length, 'construction');
     html += row('forestry', 'Forestry', 'Clears marked trees · forestry', st.jobs.forestry, people.length, 'forestry');
-    const idle = people.filter((c) => !c.workplace);
+    const away = st.colonists.filter((c) => !c.dead && c.mission >= 0);
+    if (away.length)
+      html += `<div class="jobrow"><div class="jl"><b>Away on expedition</b><small>Back when the mission ends</small><div class="chips">${away
+        .map((c) => `<span class="chip">${esc(c.name.split(' ')[0])}</span>`)
+        .join('')}</div></div></div>`;
+    const idle = people.filter((c) => !c.workplace && c.mission < 0);
     html += `<div class="jobrow"><div class="jl"><b>Unassigned</b><small>General labour</small><div class="chips">${
       idle.map((c) => `<span class="chip" data-act="sel:c:${c.id}">${esc(c.name.split(' ')[0])}</span>`).join('') || '<span class="muted">Nobody</span>'
     }</div></div></div>`;
@@ -499,14 +537,14 @@ export class Hud {
 
   private colonistsHtml(): string {
     const st = this.st;
-    const list = st.colonists.filter((c) => !c.hidden);
+    const list = st.colonists.filter((c) => !c.hidden || c.mission >= 0);
     if (!list.length) return '<p class="muted">The colonists are still aboard the shuttle.</p>';
     return `<div class="people">${list
       .map((c) => {
         const dept = DEPTS[c.dept];
         return `<button class="person ${c.dead ? 'dead' : ''}" data-act="sel:c:${c.id}" style="--dept:#${dept.color.toString(16).padStart(6, '0')}">
           <div class="pn"><b>${esc(c.name)}</b><small>${esc(c.role)} · ${esc(dept.name)}</small></div>
-          <div class="pa">${c.dead ? 'Deceased' : esc(c.task?.label ?? 'Idle')}</div>
+          <div class="pa">${c.dead ? 'Deceased' : esc(this.activity(c))}</div>
           ${c.dead ? '' : `<div class="needs">
             <label>Food</label>${bar(c.food)}<label>Rest</label>${bar(c.rest)}
             <label>Filter</label>${bar(c.indoor && st.air >= 35 ? 100 : c.filter)}<label>Mood</label>${bar(c.mood)}
@@ -536,6 +574,218 @@ export class Hud {
       <p class="muted">The game autosaves at the start of every day and when you leave the app.</p>
       ${standalone ? '' : `<p class="muted"><b>Play full-screen:</b> in Safari tap Share, then <i>Add to Home Screen</i>.</p>`}
       <p class="muted">Phase 1 build · ${esc(FLAVOR.baseName)}</p>
+    </div>`;
+  }
+
+  /* ---------------------------------------------------------- missions */
+
+  private activity(c: Colonist): string {
+    if (c.mission >= 0) {
+      const m = missionById(this.st, c.mission);
+      if (c.hidden) return 'Aboard the Samson';
+      if (m && !m.contact) return 'On expedition (no contact)';
+      return c.task?.label ?? 'On expedition';
+    }
+    return c.task?.label ?? 'Idle';
+  }
+
+  private showMission(m: Mission): void {
+    const v = this.api.view;
+    const s = samson(this.st);
+    const people = teamMembers(this.st, m).filter((c) => !c.dead && !c.hidden);
+    if (m.status === 'proposed') {
+      v.cam.x = (m.siteX + 0.5) * TILE;
+      v.cam.y = (m.siteY + 0.5) * TILE;
+      v.cam.zoom = Math.min(v.cam.zoom, 0.5);
+    } else if (people.length && m.contact) {
+      const lead = people.find((c) => c.id === m.leader) ?? people[0];
+      this.api.follow = lead.id;
+      this.select({ kind: 'colonist', id: lead.id });
+    } else if (s && (m.status === 'returning' || m.status === 'outbound' || people.length === 0)) {
+      v.cam.x = s.x * TILE;
+      v.cam.y = s.y * TILE;
+    } else {
+      v.cam.x = m.lastKnownX * TILE;
+      v.cam.y = m.lastKnownY * TILE;
+    }
+    if (v.cam.zoom < 0.35) v.cam.zoom = 0.6;
+    this.closeDrawer();
+  }
+
+  private reviewAction(cmd: string, arg: string | undefined): void {
+    const st = this.st;
+    const m = this.review !== null ? missionById(st, this.review) : undefined;
+    switch (cmd) {
+      case 'open': {
+        const mm = missionById(st, Number(arg));
+        if (!mm || mm.status !== 'proposed') {
+          this.openDrawer('missions');
+          return;
+        }
+        this.review = mm.id;
+        const avail = new Set(availableForMission(st).map((c) => c.id));
+        const team = mm.team.filter((id) => avail.has(id));
+        this.draft = { team, leader: team.includes(mm.leader) ? mm.leader : team[0] ?? -1, useAircraft: mm.useAircraft, roe: mm.roe };
+        this.reviewMsg = '';
+        this.el['h-toast'].classList.remove('show');
+        // Think it over with the clock stopped.
+        this.pausedBeforeReview = st.paused;
+        st.paused = true;
+        this.openDrawer('missions');
+        return;
+      }
+      case 'back':
+        this.endReview();
+        break;
+      case 'tog': {
+        if (!this.draft) break;
+        const id = Number(arg);
+        const d = this.draft;
+        if (d.team.includes(id)) {
+          d.team = d.team.filter((x) => x !== id);
+          if (d.leader === id) d.leader = d.team[0] ?? -1;
+        } else if (d.team.length < 6) {
+          d.team.push(id);
+          if (d.leader < 0) d.leader = id;
+        }
+        break;
+      }
+      case 'lead':
+        if (this.draft) this.draft.leader = Number(arg);
+        break;
+      case 'air':
+        if (this.draft) this.draft.useAircraft = arg === '1';
+        break;
+      case 'roe':
+        if (this.draft) this.draft.roe = arg as Roe;
+        break;
+      case 'approve': {
+        if (!m || !this.draft) break;
+        const err = approveMission(st, m, this.draft, this.api.events);
+        if (err) {
+          this.reviewMsg = err;
+          break;
+        }
+        this.endReview();
+        break;
+      }
+      case 'deny':
+        if (!m) break;
+        denyMission(st, m, this.api.events);
+        this.endReview();
+        break;
+    }
+    this.renderDrawer(true);
+  }
+
+  private endReview(): void {
+    if (this.review !== null) this.st.paused = this.pausedBeforeReview;
+    this.review = null;
+    this.draft = null;
+  }
+
+  private reviewHtml(): string {
+    const st = this.st;
+    const m = this.review !== null ? missionById(st, this.review) : undefined;
+    const d = this.draft;
+    if (!m || !d || m.status !== 'proposed') {
+      this.review = null;
+      return this.missionsHtml();
+    }
+    const lead = colonistById(st, m.proposer);
+    const dist = Math.round(baseDistance(st, m.siteX, m.siteY));
+    const radio = inRadio(st, m.siteX, m.siteY);
+    const left = Math.max(0, m.expires - st.time);
+    const avail = availableForMission(st);
+    const s = samson(st);
+    const err = canApprove(st, m, d);
+    const deptName = DEPTS[m.dept]?.name ?? m.dept;
+    const chip = (c: Colonist) => {
+      const on = d.team.includes(c.id);
+      const top = c.skills.shooting >= 7 ? ' · rifle' : '';
+      return `<button class="pick ${on ? 'on' : ''}" data-act="rv:tog:${c.id}" style="--dept:#${DEPTS[c.dept].color.toString(16).padStart(6, '0')}">
+        <b>${esc(c.name.split(' ')[0])}</b><small>${esc(c.role)}${top}</small>${on && d.leader === c.id ? '<i class="star">Leader</i>' : ''}</button>`;
+    };
+    const seg = (act: string, val: string, cur: string, label: string) => `<button class="${cur === val ? 'on' : ''}" data-act="rv:${act}:${val}">${label}</button>`;
+    return `<div class="review">
+      <div class="rv-head"><button data-act="rv:back">‹ Back</button><div><b>${esc(MISSION_NAMES[m.type])}: ${esc(m.siteName)}</b><small>Requested by ${esc(deptName)}${lead ? ` · ${esc(lead.name)}` : ''}</small></div></div>
+      <p class="reason">“${esc(m.reason)}”</p>
+      <div class="rv-grid">
+        <div class="kv"><span>Distance</span><b>${dist} tiles</b></div>
+        <div class="kv"><span>Danger</span><b class="${m.danger >= 3 ? 'bad' : m.danger === 2 ? 'warnc' : 'good'}">${dangerLabel(m.danger)}</b></div>
+        <div class="kv"><span>Radio</span><b class="${radio ? 'good' : 'warnc'}">${radio ? 'In range' : 'Out of range: team goes silent'}</b></div>
+        <div class="kv"><span>Expected</span><b>${esc(rewardText(m))}</b></div>
+        <div class="kv"><span>Answer within</span><b>${Math.floor(left / 60)}h ${String(Math.floor(left % 60)).padStart(2, '0')}m</b></div>
+        <div class="kv"><span>Supplies</span><b>${Math.min(Math.floor(st.res.filters), d.team.length * 2)} filters · ${Math.min(Math.floor(st.res.food), d.team.length * 2)} rations</b></div>
+      </div>
+      <div class="rv-sec">Team (${d.team.length}) <small>tap to add or remove · 2 to 6 people</small></div>
+      <div class="picks">${avail.map(chip).join('') || '<span class="muted">Nobody is available.</span>'}</div>
+      ${d.team.length > 1 ? `<div class="rv-sec">Leader <small>decides when to turn back</small></div><div class="seg">${d.team
+        .map((id) => colonistById(st, id)!)
+        .map((c) => `<button class="${d.leader === c.id ? 'on' : ''}" data-act="rv:lead:${c.id}">${esc(c.name.split(' ')[0])}${c.traits.includes('brave') ? ' (brave)' : c.traits.includes('cautious') ? ' (cautious)' : ''}</button>`)
+        .join('')}</div>` : ''}
+      <div class="rv-sec">Transport</div>
+      <div class="seg">${seg('air', '1', d.useAircraft ? '1' : '0', `Samson${s?.phase !== 'parked' ? ' (away)' : ''}`)}${seg('air', '0', d.useAircraft ? '1' : '0', 'On foot')}</div>
+      <div class="rv-sec">Rules of engagement</div>
+      <div class="seg">${seg('roe', 'avoid', d.roe, 'Avoid contact')}${seg('roe', 'defend', d.roe, 'Defend only')}${seg('roe', 'free', d.roe, 'Weapons free')}</div>
+      ${this.reviewMsg || err ? `<p class="bad">${esc(this.reviewMsg || err || '')}</p>` : ''}
+      <div class="rv-btns"><button class="danger" data-act="rv:deny">Deny</button><button class="primary" data-act="rv:approve" ${err ? 'disabled' : ''}>Approve</button></div>
+    </div>`;
+  }
+
+  private missionsHtml(): string {
+    const st = this.st;
+    let html = '';
+    const reqs = pendingRequests(st);
+    const act = activeMission(st);
+    if (act) html += this.activeMissionHtml(act);
+    html += `<div class="rv-sec">Requests</div>`;
+    if (reqs.length)
+      html += reqs
+        .map((m) => {
+          const left = Math.max(0, m.expires - st.time);
+          return `<div class="mcard"><div><b>${esc(MISSION_NAMES[m.type])}: ${esc(m.siteName)}</b><small>${esc(DEPTS[m.dept]?.name ?? '')} · danger ${dangerLabel(m.danger).toLowerCase()} · ${Math.floor(left / 60)}h left</small><p>${esc(m.reason)}</p></div>
+          <div class="mbtns"><button data-act="mshow:${m.id}">Show</button><button class="primary" data-act="rv:open:${m.id}">Review</button></div></div>`;
+        })
+        .join('');
+    else html += `<p class="muted">No requests right now. Departments ask for expeditions when people and the Samson are free.</p>`;
+    const past = st.missions.filter((m) => !ACTIVE.includes(m.status) && m.status !== 'proposed').slice(-8).reverse();
+    if (past.length) {
+      html += `<div class="rv-sec">History</div>`;
+      html += past
+        .map((m) => `<div class="hist ${m.status}"><b>${esc(MISSION_NAMES[m.type])}: ${esc(m.siteName)}</b><small>Day ${day(m.ended || m.created)} · ${esc(
+          m.status === 'denied' ? 'Denied' : m.status === 'expired' ? 'Expired unanswered' : m.outcome,
+        )}</small></div>`)
+        .join('');
+    }
+    const relays = st.buildings.filter((b) => b.def === 'relay' && b.built).length;
+    html += `<p class="muted small">The rings on the map show radio coverage${relays ? '' : '. Build radio relays to keep in touch with distant teams'}.</p>`;
+    return html;
+  }
+
+  private activeMissionHtml(m: Mission): string {
+    const st = this.st;
+    const statusText: Record<string, string> = {
+      boarding: 'Boarding the Samson', outbound: m.useAircraft ? 'Flying to the site' : 'Hiking to the site', onsite: 'Working on site',
+      extract: m.outcome === 'retreat' ? 'Retreating to the LZ' : m.useAircraft ? 'Waiting for pickup' : 'Hiking home', returning: 'Flying home',
+    };
+    const team = teamMembers(st, m);
+    const unit = m.type === 'samples' ? 'samples' : m.type === 'salvage' ? 'loads' : 'areas';
+    const heard = m.events.filter((e) => e.heard).slice(-5).reverse();
+    const silentFor = !m.contact ? `No contact${m.silentSince >= 0 ? ` since ${clockString(m.silentSince)}` : ''}` : '';
+    const canRecall = m.contact && ['boarding', 'outbound', 'onsite'].includes(m.status);
+    return `<div class="active">
+      <div class="ah"><div><b>${esc(MISSION_NAMES[m.type])}: ${esc(m.siteName)}</b><small>${esc(statusText[m.status] ?? m.status)}${silentFor ? ` · <span class="warnc">${silentFor}</span>` : ''}</small></div>
+      <div class="mbtns"><button data-act="mshow:${m.id}">Show</button><button class="danger" data-act="mrecall:${m.id}" ${canRecall ? '' : 'disabled'}>Recall</button></div></div>
+      <div class="needs wide">
+        <label>Progress</label>${bar((m.progress / Math.max(1, m.goal)) * 100)}<span class="num">${m.progress}/${m.goal} ${unit}</span>
+        <label>Threat</label>${m.contact ? `<div class="bar threat"><i style="width:${Math.round(m.threat)}%"></i></div><span class="num">${Math.round(m.threat)}%</span>` : '<span class="muted">unknown</span><span></span>'}
+      </div>
+      <div class="chips">${team
+        .map((c) => `<span class="chip ${c.dead ? 'deadc' : c.health < 60 ? 'hurt' : ''}" data-act="sel:c:${c.id}">${c.id === m.leader ? '★ ' : ''}${esc(c.name.split(' ')[0])}${c.dead ? ' †' : c.health < 60 ? ' (hurt)' : ''}</span>`)
+        .join('')}</div>
+      <div class="kv"><span>Packed</span><b>${m.spareFilters} filters · ${m.rations} rations · ${m.roe === 'avoid' ? 'avoid contact' : m.roe === 'defend' ? 'defend only' : 'weapons free'}</b></div>
+      ${heard.length ? `<div class="feed">${heard.map((e) => `<div class="${e.tone}"><span class="lt">${clockString(e.time)}</span>${esc(e.text)}</div>`).join('')}</div>` : ''}
     </div>`;
   }
 
@@ -577,7 +827,7 @@ export class Hud {
         <div><b>${esc(c.name)}</b><small>${esc(c.role)} · ${esc(dept.name)}</small></div>
         <button class="x" data-act="close-insp" aria-label="Close">×</button>
       </div>
-      <div class="ia">${c.dead ? 'Deceased' : esc(c.task?.label ?? 'Idle')}${c.suffocating ? ' · <span class="bad">suffocating</span>' : ''}</div>
+      <div class="ia">${c.dead ? 'Deceased' : esc(this.activity(c))}${c.suffocating ? ' · <span class="bad">suffocating</span>' : ''}</div>
       ${c.dead ? '' : `<div class="needs">
         <label>Food</label>${bar(c.food)}
         <label>Rest</label>${bar(c.rest)}
@@ -662,6 +912,10 @@ export class Hud {
 
   private renderTop(): void {
     const st = this.st;
+    const reqs = pendingRequests(st).length;
+    this.el['h-badge'].textContent = reqs ? String(reqs) : '';
+    this.el['h-badge'].classList.toggle('show', reqs > 0);
+    this.api.view.showRadio = this.tab === 'missions' || (!!activeMission(st) && this.api.view.cam.zoom < 0.45);
     this.el['h-day'].textContent = `Day ${day(st.time)}`;
     this.el['h-time'].textContent = clockString(st.time);
     const sun = sunlight(st.time);
@@ -688,7 +942,10 @@ export class Hud {
   private renderAlerts(): void {
     const alerts = computeAlerts(this.st);
     this.set('h-alerts', alerts
-      .map((a) => `<div class="al ${a.tone}" ${a.target && a.target.kind !== 'tile' ? `data-act="sel:${a.target.kind[0]}:${a.target.id}"` : ''}>${esc(a.text)}</div>`)
+      .map((a) => {
+        const act = a.id.startsWith('req') ? `data-act="rv:open:${a.id.slice(3)}"` : a.id.startsWith('silent') ? 'data-act="tab:missions"' : a.target && a.target.kind !== 'tile' ? `data-act="sel:${a.target.kind[0]}:${a.target.id}"` : '';
+        return `<div class="al ${a.tone}" ${act}>${esc(a.text)}</div>`;
+      })
       .join(''));
   }
 

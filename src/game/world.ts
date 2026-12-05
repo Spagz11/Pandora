@@ -37,6 +37,8 @@ export interface World {
   bld: Int32Array;
   /** 1 = tree marked for cutting. */
   marks: Uint8Array;
+  /** 1 = explored (fog of war lifted). */
+  explored: Uint8Array;
   /** Movement cost; 0 = blocked. Derived, rebuilt on load. */
   cost: Float32Array;
 }
@@ -89,6 +91,7 @@ export function generateWorld(seed: number, w: number, h: number): World {
     vvar: new Uint8Array(n),
     bld: new Int32Array(n).fill(-1),
     marks: new Uint8Array(n),
+    explored: new Uint8Array(n),
     cost: new Float32Array(n),
   };
 
@@ -174,6 +177,28 @@ export function refreshTile(world: World, i: number, buildingBlocks: (id: number
 
 export function rebuildCosts(world: World, buildingBlocks: (id: number) => boolean = () => false): void {
   for (let i = 0; i < world.w * world.h; i++) refreshTile(world, i, buildingBlocks);
+}
+
+/** Lift the fog in a circle. Returns true if anything new was revealed. */
+export function reveal(world: World, cx: number, cy: number, r: number): boolean {
+  let changed = false;
+  const x0 = Math.max(0, Math.floor(cx - r));
+  const x1 = Math.min(world.w - 1, Math.ceil(cx + r));
+  const y0 = Math.max(0, Math.floor(cy - r));
+  const y1 = Math.min(world.h - 1, Math.ceil(cy + r));
+  const r2 = r * r;
+  for (let y = y0; y <= y1; y++)
+    for (let x = x0; x <= x1; x++) {
+      const dx = x + 0.5 - cx;
+      const dy = y + 0.5 - cy;
+      if (dx * dx + dy * dy > r2) continue;
+      const i = y * world.w + x;
+      if (!world.explored[i]) {
+        world.explored[i] = 1;
+        changed = true;
+      }
+    }
+  return changed;
 }
 
 export function inBounds(world: World, x: number, y: number): boolean {

@@ -1,5 +1,5 @@
 import { SAVE_KEY } from './constants';
-import { blocksFn, type GameState } from './state';
+import { blocksFn, migrate, type GameState } from './state';
 import { rebuildCosts } from './world';
 
 function toB64(arr: Uint8Array): string {
@@ -28,6 +28,7 @@ export function serialize(state: GameState): string {
       veg: toB64(world.veg),
       vvar: toB64(world.vvar),
       marks: toB64(world.marks),
+      explored: toB64(world.explored),
       bld: toB64(new Uint8Array(world.bld.buffer.slice(0))),
     },
   });
@@ -49,10 +50,13 @@ export function deserialize(json: string): GameState {
       veg: fromB64(w.veg),
       vvar: fromB64(w.vvar),
       marks: fromB64(w.marks),
+      explored: w.explored ? fromB64(w.explored) : new Uint8Array(0),
       bld: new Int32Array(bldBytes.buffer, 0, n),
       cost: new Float32Array(n),
     },
   };
+  rebuildCosts(state.world, blocksFn(state));
+  migrate(state);
   rebuildCosts(state.world, blocksFn(state));
   return state;
 }

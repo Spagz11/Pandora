@@ -10,7 +10,7 @@ An overseer-style colony sim set on a living alien world. RimWorld-style art and
 2. Tap **Share**, then **Add to Home Screen**.
 3. Launch it from the home screen. It runs full-screen, works offline and saves on the phone.
 
-## How to play (Phase 1: Foundations)
+## How to play
 
 You're the overseer. You don't steer individual colonists; you plan, set jobs, and they get on with it.
 
@@ -21,6 +21,16 @@ You're the overseer. You don't steer individual colonists; you plan, set jobs, a
 - **Survive:** the air is unbreathable. Colonists wear exopacks outside and swap filters at the landing pad or a supply depot. Keep the scrubbers powered, grow food, make filters, and build beds for everyone.
 - A supply shuttle arrives every 15 days with steel, food, filters and new colonists if you have spare beds.
 - A day lasts about 30 minutes at 1× (15 at 2×, 10 at 3×). The game autosaves each morning and whenever you leave the app.
+
+## Expeditions (Phase 2: First expeditions)
+
+- Departments and colonists **request missions**: sample runs, scouting into the fog of war, and salvage at wrecks you've discovered. A badge on **Missions** shows waiting requests; the game pauses while you review one.
+- **Approve, modify or deny.** Pick who goes (2 to 6 people) and who leads, whether they fly in the Samson or hike, and the rules of engagement (avoid contact, defend only, weapons free). The quartermaster packs filters and rations.
+- Watch it happen: the Samson flies out, drops the team at the landing zone and returns to base. Status bubbles and radio chatter report progress, threats and discoveries.
+- **The leader decides when to turn back.** A threat level builds from tracks, weather, night and predators. Brave leaders push on; cautious ones call the dustoff early. You can **Recall** a team while you have radio contact.
+- **Radio range:** the helipad mast reaches 45 tiles. Beyond that, teams go silent until they come back into range. Build **radio relays** to extend coverage.
+- **Thanators** stalk field teams. Your people shoot back based on skill and orders; injuries and deaths are permanent.
+- Samples are sold to the Company on the next supply shuttle (3 steel each). Salvage brings back steel.
 
 ## Development
 

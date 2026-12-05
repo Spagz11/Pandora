@@ -2,11 +2,11 @@ import { MAP_H, MAP_W, START_HOUR } from './constants';
 import { BUILDINGS, DEPTS, SKILLS, TRAIT_CONFLICTS, TRAIT_IDS, type ResKey, type Skill } from './defs';
 import { FIRST_NAMES, LAST_NAMES } from './flavor';
 import { Rng } from './rng';
-import { generateWorld, idx, inBounds, rebuildCosts, refreshTile, T, V, type World } from './world';
+import { generateWorld, idx, inBounds, rebuildCosts, refreshTile, reveal, T, V, type World } from './world';
 
 export type Tone = 'info' | 'good' | 'warn' | 'bad';
 
-export type TaskKind = 'wander' | 'sleep' | 'eat' | 'filter' | 'work' | 'build' | 'cut' | 'flee' | 'relax' | 'disembark';
+export type TaskKind = 'wander' | 'sleep' | 'eat' | 'filter' | 'work' | 'build' | 'cut' | 'flee' | 'relax' | 'disembark' | 'board' | 'mission';
 
 export interface Task {
   kind: TaskKind;
@@ -57,6 +57,10 @@ export interface Colonist {
   needCheckAt: number;
   hidden: boolean;
   suffocating: boolean;
+  /** Mission id while assigned to an expedition, else -1. */
+  mission: number;
+  /** Game minutes until this colonist can fire again. */
+  fireCd: number;
 }
 
 export interface Building {
@@ -77,19 +81,110 @@ export interface Building {
 
 export interface Aircraft {
   id: number;
-  kind: 'shuttle';
+  kind: 'shuttle' | 'samson';
   x: number;
   y: number;
   fromX: number;
   fromY: number;
   toX: number;
   toY: number;
-  phase: 'inbound' | 'landed' | 'outbound' | 'gone';
+  phase: 'inbound' | 'landed' | 'outbound' | 'gone' | 'parked' | 'flying';
   t: number;
   heading: number;
   alt: number;
   cargo: Partial<Record<ResKey, number>>;
   passengers: number;
+  /** Samson only: where it's headed and for which mission. */
+  dest?: 'site' | 'home';
+  mission?: number;
+}
+
+export type MissionType = 'samples' | 'scout' | 'salvage';
+export type MissionStatus =
+  | 'proposed' | 'boarding' | 'outbound' | 'onsite' | 'extract' | 'returning' | 'done' | 'aborted' | 'failed' | 'denied' | 'expired';
+export type Roe = 'avoid' | 'defend' | 'free';
+
+export interface MissionEvent {
+  time: number;
+  text: string;
+  tone: Tone;
+  heard: boolean;
+}
+
+export interface Mission {
+  id: number;
+  type: MissionType;
+  status: MissionStatus;
+  dept: string;
+  proposer: number;
+  reason: string;
+  siteX: number;
+  siteY: number;
+  siteName: string;
+  poi: number;
+  lzX: number;
+  lzY: number;
+  team: number[];
+  leader: number;
+  useAircraft: boolean;
+  roe: Roe;
+  threat: number;
+  danger: number;
+  progress: number;
+  goal: number;
+  found: number;
+  created: number;
+  expires: number;
+  started: number;
+  ended: number;
+  waypoints: number[];
+  spareFilters: number;
+  rations: number;
+  contact: boolean;
+  lastKnownX: number;
+  lastKnownY: number;
+  events: MissionEvent[];
+  outcome: string;
+  nextEventAt: number;
+  nextReportAt: number;
+  predators: number;
+  injuries: number;
+  deaths: number;
+  boardDeadline: number;
+  /** Time of the last objective progress, to detect stalls. */
+  progressAt: number;
+  /** When the team first went out of radio range (for a short grace period). */
+  silentSince: number;
+}
+
+export interface Poi {
+  id: number;
+  kind: 'grove' | 'crash' | 'spring' | 'cave';
+  x: number;
+  y: number;
+  name: string;
+  discovered: boolean;
+  /** Remaining yield; 0 = exhausted. */
+  yield: number;
+}
+
+export interface Animal {
+  id: number;
+  kind: 'thanator';
+  x: number;
+  y: number;
+  hp: number;
+  state: 'stalk' | 'charge' | 'attack' | 'flee' | 'dead';
+  target: number;
+  path: number[];
+  facing: 1 | -1;
+  heading: number;
+  moving: boolean;
+  timer: number;
+  repath: number;
+  mission: number;
+  fleeX: number;
+  fleeY: number;
 }
 
 export interface LogEntry {
@@ -112,6 +207,9 @@ export interface GameState {
   colonists: Colonist[];
   buildings: Building[];
   aircraft: Aircraft[];
+  missions: Mission[];
+  pois: Poi[];
+  animals: Animal[];
   nextId: number;
   res: Record<ResKey, number>;
   power: { gen: number; use: number; demand: number; stored: number; cap: number; short: boolean };
@@ -123,7 +221,7 @@ export interface GameState {
   flags: Record<string, number>;
 }
 
-export const STORAGE_CAP = { steel: 999, timber: 999, food: 400, filters: 120 };
+export const STORAGE_CAP = { steel: 999, timber: 999, food: 400, filters: 120, samples: 500 };
 
 export function rngOf(state: GameState): Rng {
   const r = new Rng(0);
@@ -322,6 +420,8 @@ export function makeColonist(state: GameState, rng: Rng, deptId: string, roleIdx
     needCheckAt: 0,
     hidden: false,
     suffocating: false,
+    mission: -1,
+    fireCd: 0,
   };
 }
 
@@ -337,8 +437,11 @@ export function newGame(seed: number): GameState {
     colonists: [],
     buildings: [],
     aircraft: [],
+    missions: [],
+    pois: [],
+    animals: [],
     nextId: 1,
-    res: { steel: 200, timber: 30, food: 90, filters: 30 },
+    res: { steel: 200, timber: 30, food: 90, filters: 30, samples: 0 },
     power: { gen: 0, use: 0, demand: 0, stored: 0, cap: 0, short: false },
     air: 100,
     jobs: { construction: 2, forestry: 1 },
@@ -353,7 +456,10 @@ export function newGame(seed: number): GameState {
   placeBuilding(state, 'habitat', cx - 7, cy - 6, true);
   placeBuilding(state, 'scrubber', cx + 3, cy - 6, true);
   placeBuilding(state, 'generator', cx + 6, cy - 6, true);
+  placeBuilding(state, 'helipad', cx + 4, cy + 1, true);
   rebuildCosts(world, blocksFn(state));
+  reveal(world, cx, cy, 24);
+  generatePois(state);
 
   // The colonists arrive by shuttle; they spawn when it lands.
   const rng = rngOf(state);
@@ -366,9 +472,108 @@ export function newGame(seed: number): GameState {
     state.colonists.push(c);
   }
   state.rngState = rng.state;
-  launchShuttle(state, {}, 0);
+  // The colony's own Samson flies the first team in and stays.
+  const heli = state.buildings.find((b) => b.def === 'helipad')!;
+  const toX = heli.x + 1.5;
+  const toY = heli.y + 1.5;
+  state.aircraft.push({
+    id: state.nextId++, kind: 'samson', x: toX - 60, y: toY + 40, fromX: toX - 60, fromY: toY + 40, toX, toY,
+    phase: 'inbound', t: 0, heading: 0, alt: 1, cargo: {}, passengers: 0,
+  });
   state.flags.introPending = 1;
   return state;
+}
+
+const POI_NAMES: Record<Poi['kind'], string[]> = {
+  grove: ['Glowgrove', 'Spiral Grove', 'Whispering Grove', 'Lumen Thicket'],
+  crash: ['Prospector Wreck', 'Lost Survey Drone', 'Downed Cargo Pod', 'Crashed Scorpion'],
+  spring: ['Blue Springs', 'Mist Pools', 'Fernwater'],
+  cave: ['Hollow Rock', 'Echo Caves', 'Root Caverns'],
+};
+
+function compass(dx: number, dy: number): string {
+  const a = (Math.atan2(dy, dx) * 180) / Math.PI;
+  const dirs = ['East', 'Southeast', 'South', 'Southwest', 'West', 'Northwest', 'North', 'Northeast'];
+  return dirs[(Math.round(a / 45) + 8) % 8];
+}
+
+export { compass };
+
+/** Scatter points of interest through the jungle; most start hidden under the fog. */
+export function generatePois(state: GameState): void {
+  const wd = state.world;
+  const rng = new Rng(state.seed ^ 0x9e3779b9);
+  const cx = wd.w / 2;
+  const cy = wd.h / 2;
+  const kinds: Poi['kind'][] = ['grove', 'grove', 'crash', 'crash', 'spring', 'cave', 'grove', 'crash', 'spring', 'cave', 'grove'];
+  const used: Record<string, number> = {};
+  for (const kind of kinds) {
+    for (let tries = 0; tries < 200; tries++) {
+      const a = rng.next() * Math.PI * 2;
+      const d = rng.range(22, 82);
+      const x = Math.floor(cx + Math.cos(a) * d);
+      const y = Math.floor(cy + Math.sin(a) * d);
+      if (!inBounds(wd, x, y) || x < 4 || y < 4 || x > wd.w - 5 || y > wd.h - 5) continue;
+      const i = idx(wd.w, x, y);
+      const t = wd.terrain[i];
+      if (t === T.Deep || t === T.Shallow || t === T.Rock) continue;
+      if (kind === 'cave' && wd.terrain.slice(i - 3, i + 3).every((v) => v !== T.Rock)) {
+        // Caves prefer rocky ground nearby, but accept anywhere after many tries.
+        if (tries < 120) continue;
+      }
+      if (state.pois.some((p) => Math.hypot(p.x - x, p.y - y) < 18)) continue;
+      const names = POI_NAMES[kind];
+      const n = used[kind] ?? 0;
+      used[kind] = n + 1;
+      const base = names[n % names.length];
+      state.pois.push({
+        id: state.nextId++, kind, x, y, name: base, discovered: false,
+        yield: kind === 'crash' ? rng.int(60, 110) : rng.int(10, 18),
+      });
+      break;
+    }
+  }
+}
+
+/** Bring older saves up to date with fields added in later phases. */
+export function migrate(state: GameState): void {
+  const wd = state.world;
+  state.missions ??= [];
+  state.pois ??= [];
+  state.animals ??= [];
+  state.res.samples ??= 0;
+  state.power.demand ??= 0;
+  for (const c of state.colonists) {
+    c.mission ??= -1;
+    c.fireCd ??= 0;
+  }
+  if (!wd.explored || wd.explored.length !== wd.w * wd.h) {
+    wd.explored = new Uint8Array(wd.w * wd.h);
+    reveal(wd, wd.w / 2, wd.h / 2, 24);
+  }
+  if (!state.buildings.some((b) => b.def === 'helipad')) {
+    const cx = Math.floor(wd.w / 2);
+    const cy = Math.floor(wd.h / 2);
+    outer: for (let r = 0; r < 12; r++)
+      for (let dy = -r; dy <= r; dy++)
+        for (let dx = -r; dx <= r; dx++) {
+          const x = cx + 4 + dx;
+          const y = cy + 1 + dy;
+          if (canPlace(state, 'helipad', x, y, true).ok && canPlace(state, 'helipad', x, y, true).trees === 0) {
+            placeBuilding(state, 'helipad', x, y, true);
+            break outer;
+          }
+        }
+  }
+  if (!state.pois.length) generatePois(state);
+  if (!state.aircraft.some((a) => a.kind === 'samson')) {
+    const heli = state.buildings.find((b) => b.def === 'helipad');
+    if (heli) {
+      const x = heli.x + 1.5;
+      const y = heli.y + 1.5;
+      state.aircraft.push({ id: state.nextId++, kind: 'samson', x, y, fromX: x, fromY: y, toX: x, toY: y, phase: 'parked', t: 0, heading: -Math.PI / 2, alt: 0, cargo: {}, passengers: 0 });
+    }
+  }
 }
 
 export function launchShuttle(state: GameState, cargo: Partial<Record<ResKey, number>>, passengers: number): Aircraft {

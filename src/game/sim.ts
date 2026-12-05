@@ -7,16 +7,21 @@ import {
   type Building, type Colonist, type GameState, type LogEntry, type Target, type TaskKind, type Tone,
 } from './state';
 import { idx, inBounds, refreshTile, V } from './world';
-import { blocksFn } from './state';
+import { blocksFn, type Mission } from './state';
 import type { Rng } from './rng';
+import { missionColonist, updateMissions } from './missions';
 
 export interface SimEvents {
   bubble(target: Target, text: string, tone?: Tone): void;
   logged(entry: LogEntry, pause: boolean): void;
+  /** A new mission request has arrived. */
+  request?(m: Mission): void;
+  /** A gunshot, for tracer effects. Coordinates in tiles. */
+  shot?(x1: number, y1: number, x2: number, y2: number, hit: boolean): void;
 }
 
 const PRIORITY: Record<TaskKind, number> = {
-  flee: 6, filter: 5, eat: 4, sleep: 3, disembark: 3, work: 2, build: 2, cut: 2, relax: 1, wander: 0,
+  flee: 6, filter: 5, eat: 4, sleep: 3, disembark: 3, work: 2, build: 2, cut: 2, relax: 1, wander: 0, board: 7, mission: 7,
 };
 
 /** The workshop stops making filters once this many are in stock, to save steel. */
@@ -35,6 +40,11 @@ export function addLog(state: GameState, ev: SimEvents, text: string, tone: Tone
 
 export function alive(state: GameState): Colonist[] {
   return state.colonists.filter((c) => !c.dead && !c.hidden);
+}
+
+/** Living colonists at the outpost (not away on an expedition). */
+export function atBase(state: GameState): Colonist[] {
+  return state.colonists.filter((c) => !c.dead && !c.hidden && c.mission < 0);
 }
 
 /** Advance the simulation by `realDt` seconds of wall-clock time. */
@@ -57,6 +67,7 @@ function step(state: GameState, dt: number, ev: SimEvents, rng: Rng): void {
   if (day(before) !== day(state.time)) onNewDay(state, ev);
 
   updateAircraft(state, dt, ev, rng);
+  updateMissions(state, dt, ev, rng);
   updatePower(state, dt);
   updateAir(state, dt, ev);
 
@@ -97,6 +108,7 @@ export function countBeds(state: GameState): number {
 
 function updateAircraft(state: GameState, dt: number, ev: SimEvents, rng: Rng): void {
   for (const a of state.aircraft) {
+    if (a.kind !== 'shuttle') continue;
     if (a.phase === 'inbound' || a.phase === 'outbound') {
       const speed = 22; // tiles per game minute
       const dx = a.toX - a.x;
@@ -161,6 +173,13 @@ function onShuttleLanded(state: GameState, cargo: Partial<Record<ResKey, number>
     parts.push(`${v} ${k}`);
   }
   if (parts.length) addLog(state, ev, `Supplies unloaded: ${parts.join(', ')}.`, 'good', { kind: 'building', id: pad.id });
+  if (state.res.samples >= 1) {
+    const n = Math.floor(state.res.samples);
+    const pay = n * 3;
+    state.res.samples -= n;
+    state.res.steel = Math.min(STORAGE_CAP.steel, state.res.steel + pay);
+    addLog(state, ev, `${FLAVOR.company[0].toUpperCase()}${FLAVOR.company.slice(1)} paid ${pay} steel for ${n} research sample${n > 1 ? 's' : ''}.`, 'good', { kind: 'building', id: pad.id });
+  }
   const depts: [string, number][] = [['ops', 0], ['ops', 1], ['sci', 0], ['sci', 1], ['sec', 0], ['med', 0]];
   for (let i = 0; i < passengers; i++) {
     const [d, r] = rng.pick(depts);
@@ -227,7 +246,7 @@ function updatePower(state: GameState, dt: number): void {
 }
 
 function updateAir(state: GameState, dt: number, ev: SimEvents): void {
-  const pop = alive(state).length;
+  const pop = atBase(state).length;
   let cap = 0;
   for (const b of state.buildings) if (b.built && b.powered && BUILDINGS[b.def].air) cap += BUILDINGS[b.def].air!;
   const prev = state.air;
@@ -257,7 +276,7 @@ export function workplaceGroups(state: GameState): { key: string; n: number }[] 
 }
 
 export function assignJobs(state: GameState): void {
-  const people = alive(state);
+  const people = atBase(state);
   const free = new Set(people);
   const groups = workplaceGroups(state);
   const valid = new Set(groups.map((g) => g.key));
@@ -314,7 +333,7 @@ function assignBeds(state: GameState): void {
 
 /* ------------------------------------------------------------ colonists */
 
-function traitMul(c: Colonist, key: 'work' | 'walk' | 'filter' | 'botany'): number {
+export function traitMul(c: Colonist, key: 'work' | 'walk' | 'filter' | 'botany'): number {
   let m = 1;
   for (const t of c.traits) m *= TRAITS[t][key] ?? 1;
   return m;
@@ -324,7 +343,7 @@ function hasTrait(c: Colonist, id: string): boolean {
   return c.traits.includes(id);
 }
 
-function workSpeed(c: Colonist, skill: Skill): number {
+export function workSpeed(c: Colonist, skill: Skill): number {
   const moodMul = c.mood < 25 ? 0.75 : c.mood > 75 ? 1.1 : 1;
   return (0.5 + c.skills[skill] * 0.06) * traitMul(c, 'work') * moodMul * (c.health < 50 ? 0.6 : 1);
 }
@@ -341,7 +360,7 @@ function footprintTiles(state: GameState, b: Building): number[] {
 }
 
 /** Walkable tiles inside the footprint, or the ring around it if it's solid. */
-function approachTiles(state: GameState, b: Building, inside: boolean): Set<number> {
+export function approachTiles(state: GameState, b: Building, inside: boolean): Set<number> {
   const def = BUILDINGS[b.def];
   const wd = state.world;
   const out = new Set<number>();
@@ -358,7 +377,7 @@ function approachTiles(state: GameState, b: Building, inside: boolean): Set<numb
   return out;
 }
 
-function neighbourTiles(state: GameState, i: number): Set<number> {
+export function neighbourTiles(state: GameState, i: number): Set<number> {
   const wd = state.world;
   const x = i % wd.w;
   const y = (i - x) / wd.w;
@@ -373,7 +392,7 @@ function neighbourTiles(state: GameState, i: number): Set<number> {
   return out;
 }
 
-function startTask(state: GameState, c: Colonist, kind: TaskKind, target: number, goals: Set<number>, label: string): boolean {
+export function startTask(state: GameState, c: Colonist, kind: TaskKind, target: number, goals: Set<number>, label: string): boolean {
   const path = findPath(state.world, tileIndex(state, c), goals);
   if (!path) return false;
   // Pick a random final tile inside small goal sets so people don't stack.
@@ -567,11 +586,27 @@ function decide(state: GameState, c: Colonist, rng: Rng): void {
   relaxTask(state, c, rng);
 }
 
-type MoveResult = 'moving' | 'arrived' | 'blocked';
+export type MoveResult = 'moving' | 'arrived' | 'blocked';
+
+export interface Agent {
+  x: number;
+  y: number;
+  path: number[];
+  facing: 1 | -1;
+  moving: boolean;
+  heading?: number;
+}
 
 function moveAlong(state: GameState, c: Colonist, dt: number): MoveResult {
+  return moveAgent(state, c, dt, 1);
+}
+
+/** Walk any agent (colonist or animal) along its tile path. */
+export function moveAgent(state: GameState, c: Agent, dt: number, mul: number): MoveResult {
   const wd = state.world;
-  let budget = dt * WALK_SPEED * traitMul(c, 'walk') * (c.health < 40 ? 0.6 : 1) * (c.suffocating ? 1.2 : 1);
+  const col = c as Partial<Colonist>;
+  const personal = col.traits ? traitMul(col as Colonist, 'walk') * (col.health! < 40 ? 0.6 : 1) * (col.suffocating ? 1.2 : 1) : 1;
+  let budget = dt * WALK_SPEED * personal * mul;
   while (budget > 1e-6 && c.path.length) {
     const next = c.path[0];
     const cost = wd.cost[next];
@@ -582,6 +617,7 @@ function moveAlong(state: GameState, c: Colonist, dt: number): MoveResult {
     const dy = ty - c.y;
     const dist = Math.hypot(dx, dy);
     if (Math.abs(dx) > 0.01) c.facing = dx > 0 ? 1 : -1;
+    if (dist > 0.01 && c.heading !== undefined) c.heading = Math.atan2(dy, dx);
     const reach = budget / cost;
     if (dist <= reach) {
       c.x = tx;
@@ -598,7 +634,7 @@ function moveAlong(state: GameState, c: Colonist, dt: number): MoveResult {
   return c.path.length ? 'moving' : 'arrived';
 }
 
-function addMemory(c: Colonist, id: string, text: string, mood: number, until: number): void {
+export function addMemory(c: Colonist, id: string, text: string, mood: number, until: number): void {
   const m = c.memories.find((x) => x.id === id);
   if (m) {
     m.until = until;
@@ -624,7 +660,7 @@ function targetMood(state: GameState, c: Colonist): number {
   return Math.max(0, Math.min(100, m));
 }
 
-function die(state: GameState, c: Colonist, cause: string, ev: SimEvents): void {
+export function die(state: GameState, c: Colonist, cause: string, ev: SimEvents): void {
   c.dead = true;
   c.task = null;
   c.path = [];
@@ -683,6 +719,10 @@ function updateColonist(state: GameState, c: Colonist, dt: number, ev: SimEvents
   c.memories = c.memories.filter((m) => m.until > state.time);
   const tm = targetMood(state, c);
   c.mood += (tm - c.mood) * Math.min(1, dt * 0.01);
+  if (c.mission >= 0) {
+    missionColonist(state, c, dt, ev, rng);
+    return;
+  }
   if (c.mood < 15 && state.time > c.breakdownUntil + 720 && rng.chance(dt * 0.002)) {
     c.breakdownUntil = state.time + 180;
     c.task = null;
@@ -860,6 +900,18 @@ export function computeAlerts(state: GameState): Alert[] {
   if (state.air < AIR_SAFE) out.push({ id: 'air', text: 'Base air unbreathable', tone: 'bad' });
   else if (state.air < 70) out.push({ id: 'air', text: 'Base air thinning', tone: 'warn' });
   const pop = people.length;
+  for (const a of state.animals)
+    if (a.state === 'charge' || a.state === 'attack') {
+      const m = state.missions.find((x) => x.id === a.mission);
+      if (m?.contact) {
+        out.push({ id: `pred${a.id}`, text: 'Thanator attacking the team!', tone: 'bad', target: { kind: 'colonist', id: a.target } });
+        break;
+      }
+    }
+  for (const m of state.missions) {
+    if (m.status === 'proposed') out.push({ id: `req${m.id}`, text: 'Mission request waiting', tone: 'info' });
+    else if (['outbound', 'onsite', 'extract'].includes(m.status) && !m.contact) out.push({ id: `silent${m.id}`, text: 'Field team out of contact', tone: 'warn' });
+  }
   if (state.res.food < pop * 3) out.push({ id: 'food', text: 'Food running low', tone: state.res.food < pop ? 'bad' : 'warn' });
   if (state.res.filters < pop * 1.5) out.push({ id: 'filters', text: 'Exopack filters low', tone: state.res.filters < 2 ? 'bad' : 'warn' });
   if (state.power.short) out.push({ id: 'power', text: 'Power shortage', tone: 'bad' });

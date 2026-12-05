@@ -2,7 +2,8 @@ import { Application, Container, Graphics, Sprite, Text, Texture, TilingSprite }
 import { TILE } from '../game/constants';
 import { BUILDINGS } from '../game/defs';
 import { hash2 } from '../game/rng';
-import { canPlace, colonistById, buildingById, sunlight, type Colonist, type GameState, type Target, type Tone } from '../game/state';
+import { canPlace, colonistById, buildingById, sunlight, type Colonist, type GameState, type Mission, type Target, type Tone } from '../game/state';
+import { ACTIVE, MISSION_NAMES, missionById } from '../game/missions';
 import { idx, T, V } from '../game/world';
 import * as art from './art';
 
@@ -42,6 +43,21 @@ interface AircraftGfx {
   beacon: Sprite;
 }
 
+interface AnimalGfx {
+  sprite: Sprite;
+  alive: Texture;
+  dead: Texture;
+}
+
+interface Tracer {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  hit: boolean;
+  life: number;
+}
+
 interface Bubble {
   root: Container;
   target: Target;
@@ -76,6 +92,19 @@ export class View {
   private airL = new Container();
   private dark = new Sprite(Texture.WHITE);
   private lightL = new Container();
+  private fxG = new Graphics();
+  private fogSprite = new Sprite();
+  private fogCanvas: HTMLCanvasElement | null = null;
+  private fogVer = -1;
+  private markerL = new Container();
+  private markerG = new Graphics();
+  private poiMarks = new Map<number, Container>();
+  private missionLabels = new Map<number, Text>();
+  private lastKnown = new Map<number, Text>();
+  private animals = new Map<number, AnimalGfx>();
+  private tracers: Tracer[] = [];
+  /** Draw radio coverage circles (Missions screen open). */
+  showRadio = false;
   private bubbleL = new Container();
   private overlayL = new Container();
 
@@ -105,6 +134,10 @@ export class View {
     mark: Texture.EMPTY,
     sel: Texture.EMPTY,
     shuttle: null as null | { body: Texture; rotor: Texture; shadow: Texture },
+    valkyrie: null as null | { body: Texture; shadow: Texture },
+    thanator: Texture.EMPTY,
+    thanatorDead: Texture.EMPTY,
+    pois: {} as Record<string, Texture>,
     detail: Texture.EMPTY,
   };
   buildingArt: Record<string, art.BuildingArt> = {};
@@ -129,12 +162,16 @@ export class View {
     this.tex.sel = art.selectionTexture();
     this.tex.shuttle = art.shuttleTextures();
     this.tex.detail = art.detailTexture();
+    this.tex.valkyrie = art.valkyrieTextures();
+    this.tex.thanator = art.thanatorTexture();
+    this.tex.thanatorDead = art.thanatorTexture(true);
+    this.tex.pois = art.poiTextures();
     this.buildingArt = art.buildingArt();
 
     this.lightL.blendMode = 'add';
     for (const l of [
-      this.groundL, this.bldL, this.vegL, this.markL, this.pawnL, this.airShadowL, this.airL, this.dark, this.lightL,
-      this.bubbleL, this.overlayL,
+      this.groundL, this.bldL, this.vegL, this.markL, this.pawnL, this.fxG, this.airShadowL, this.airL, this.dark, this.lightL,
+      this.fogSprite, this.markerL, this.bubbleL, this.overlayL,
     ])
       this.world.addChild(l);
     this.selRing.texture = this.tex.sel;
@@ -142,6 +179,7 @@ export class View {
     this.selRing.visible = false;
     this.overlayL.addChild(this.ghostTiles, this.ghost, this.selRing);
     this.ghost.addChild(this.ghostSprite);
+    this.markerL.addChild(this.markerG);
     this.ghost.visible = false;
     app.stage.addChild(this.world);
   }
@@ -152,6 +190,20 @@ export class View {
     const wd = state.world;
     for (const l of [this.groundL, this.bldL, this.vegL, this.markL, this.pawnL, this.airShadowL, this.airL, this.lightL, this.bubbleL])
       l.removeChildren().forEach((c) => c.destroy({ children: true }));
+    for (const c of this.markerL.removeChildren()) if (c !== this.markerG) c.destroy({ children: true });
+    this.markerL.addChild(this.markerG);
+    this.poiMarks.clear();
+    this.missionLabels.clear();
+    this.lastKnown.clear();
+    this.animals.clear();
+    this.tracers = [];
+    this.fogCanvas = art.fogCanvas(wd.w, wd.h);
+    this.fogVer = -1;
+    const fogTex = Texture.from(this.fogCanvas);
+    fogTex.source.scaleMode = 'linear';
+    this.fogSprite.texture = fogTex;
+    this.fogSprite.scale.set(TILE);
+    this.fogSprite.position.set(0, 0);
     this.chunks = [];
     this.vegSprites.clear();
     this.marks.clear();
@@ -290,6 +342,11 @@ export class View {
     this.bubbles.set(key, { root, target, life: 4.5 });
   }
 
+  /** Gunfire tracer between two tile positions. */
+  shot(x1: number, y1: number, x2: number, y2: number, hit: boolean): void {
+    this.tracers.push({ x1: x1 * TILE, y1: y1 * TILE - 10, x2: x2 * TILE + (hit ? 0 : (Math.random() - 0.5) * 30), y2: y2 * TILE + (hit ? 0 : (Math.random() - 0.5) * 30), hit, life: 0.14 });
+  }
+
   private targetPos(t: Target): { x: number; y: number; h: number } | null {
     if (t.kind === 'colonist') {
       const c = colonistById(this.state, t.id);
@@ -410,9 +467,17 @@ export class View {
     const pulse = 0.85 + Math.sin(this.time * 1.3) * 0.15;
     for (const c of this.chunks) if (c.glow.visible) c.glow.alpha = pulse;
 
+    if ((st.flags.fogVer ?? 0) !== this.fogVer && this.fogCanvas) {
+      this.fogVer = st.flags.fogVer ?? 0;
+      art.paintFog(this.fogCanvas, wd.explored, wd.w, wd.h);
+      this.fogSprite.texture.source.update();
+    }
     this.syncBuildings();
     this.syncPawns(dt);
+    this.syncAnimals();
     this.syncAircraft(dt);
+    this.syncFx(dt);
+    this.syncMarkers();
     this.updateTrails(dt);
     this.updateBubbles(dt);
     this.updateSelection();
@@ -511,6 +576,7 @@ export class View {
   private syncPawns(dt: number): void {
     const st = this.state;
     const zoomBoost = Math.max(1, 0.5 / this.cam.zoom);
+    const labels: PawnGfx[] = [];
     for (const c of st.colonists) {
       let g = this.pawns.get(c.id);
       if (!g) {
@@ -541,9 +607,11 @@ export class View {
         g = { root, body, masked, bare, corpse, label, lamp, trailT: 0 };
         this.pawns.set(c.id, g);
       }
-      g.root.visible = !c.hidden;
-      g.lamp.visible = !c.hidden && !c.dead && !c.indoor;
-      if (c.hidden) continue;
+      const m = c.mission >= 0 ? missionById(st, c.mission) : undefined;
+      const silent = !!m && !m.contact && ACTIVE.includes(m.status);
+      g.root.visible = !c.hidden && !silent;
+      g.lamp.visible = g.root.visible && !c.dead && !c.indoor;
+      if (!g.root.visible) continue;
       const tex = c.dead ? g.corpse : c.indoor && st.air >= 35 ? g.bare : g.masked;
       if (g.body.texture !== tex) g.body.texture = tex;
       const bob = c.moving && !c.dead ? Math.abs(Math.sin(this.time * 11 + c.id)) * 2.2 : 0;
@@ -552,6 +620,7 @@ export class View {
       g.body.scale.x = 0.5 * c.facing;
       g.root.scale.set(zoomBoost);
       g.label.visible = this.cam.zoom > 0.8 || (this.selected?.kind === 'colonist' && this.selected.id === c.id);
+      if (g.label.visible) labels.push(g);
       g.lamp.position.set(c.x * TILE, c.y * TILE);
       // Glowing footprints at night on living ground.
       if (c.moving && !c.indoor && this.night > 0.4) {
@@ -563,6 +632,189 @@ export class View {
         }
       }
     }
+    this.declutterLabels(labels);
+  }
+
+  /** Hide name labels that would sit on top of another one. */
+  private declutterLabels(labels: PawnGfx[]): void {
+    const sel = this.selected?.kind === 'colonist' ? this.selected.id : -1;
+    labels.sort((a, b) => (b === this.pawnBySel(sel) ? 1 : 0) - (a === this.pawnBySel(sel) ? 1 : 0) || a.root.y - b.root.y);
+    const placed: { x: number; y: number; w: number }[] = [];
+    const k = this.cam.zoom;
+    for (const g of labels) {
+      const x = g.root.x;
+      const y = g.root.y;
+      const w = (g.label.width * g.root.scale.x) / 2 + 4 / k;
+      const hit = placed.some((p) => Math.abs(p.x - x) < p.w + w && Math.abs(p.y - y) < 16 * g.root.scale.y);
+      if (hit) g.label.visible = false;
+      else placed.push({ x, y, w });
+    }
+  }
+
+  private pawnBySel(id: number): PawnGfx | undefined {
+    return id >= 0 ? this.pawns.get(id) : undefined;
+  }
+
+  private syncAnimals(): void {
+    const st = this.state;
+    const seen = new Set<number>();
+    for (const a of st.animals) {
+      seen.add(a.id);
+      let g = this.animals.get(a.id);
+      if (!g) {
+        const sprite = new Sprite(this.tex.thanator);
+        sprite.anchor.set(0.5);
+        this.pawnL.addChild(sprite);
+        g = { sprite, alive: this.tex.thanator, dead: this.tex.thanatorDead };
+        this.animals.set(a.id, g);
+      }
+      const m = missionById(st, a.mission);
+      g.sprite.visible = !m || m.contact || !ACTIVE.includes(m.status);
+      const dead = a.state === 'dead';
+      g.sprite.texture = dead ? g.dead : g.alive;
+      g.sprite.position.set(a.x * TILE, a.y * TILE);
+      g.sprite.rotation = a.heading;
+      const bob = a.moving && !dead ? Math.sin(this.time * 14 + a.id) * 0.03 : 0;
+      g.sprite.scale.set(0.72 * Math.max(1, 0.45 / this.cam.zoom) * (1 + bob));
+      g.sprite.alpha = dead ? 0.8 : 1;
+    }
+    for (const [id, g] of this.animals)
+      if (!seen.has(id)) {
+        g.sprite.destroy();
+        this.animals.delete(id);
+      }
+  }
+
+  private syncFx(dt: number): void {
+    const g = this.fxG;
+    g.clear();
+    for (const t of this.tracers) {
+      t.life -= dt;
+      if (t.life <= 0) continue;
+      g.moveTo(t.x1, t.y1).lineTo(t.x2, t.y2).stroke({ color: t.hit ? 0xffe08a : 0xffffff, width: 2, alpha: Math.min(1, t.life * 9) });
+      g.circle(t.x1, t.y1, 4).fill({ color: 0xffd060, alpha: Math.min(1, t.life * 9) });
+    }
+    this.tracers = this.tracers.filter((t) => t.life > 0);
+  }
+
+  private missionLabel(m: Mission): string {
+    const status: Record<string, string> = {
+      proposed: 'Requested', boarding: 'Boarding', outbound: 'En route', onsite: 'On site', extract: 'Extracting', returning: 'Returning',
+    };
+    const threat = m.status === 'onsite' || m.status === 'extract' ? ` · threat ${Math.round(m.threat)}%` : '';
+    return `${MISSION_NAMES[m.type]} · ${status[m.status] ?? ''}${m.contact ? threat : ' · no contact'}`;
+  }
+
+  private syncMarkers(): void {
+    const st = this.state;
+    const k = 1 / this.cam.zoom;
+    const g = this.markerG;
+    g.clear();
+    // Radio coverage.
+    if (this.showRadio) {
+      for (const b of st.buildings) {
+        const d = BUILDINGS[b.def];
+        if (!d.radio || !b.built) continue;
+        const on = d.power >= 0 || b.powered;
+        g.circle((b.x + d.w / 2) * TILE, (b.y + d.h / 2) * TILE, d.radio * TILE)
+          .fill({ color: 0x4fd8c0, alpha: on ? 0.05 : 0.02 })
+          .stroke({ color: on ? 0x4fd8c0 : 0xff6b6b, width: 2 * k, alpha: 0.7 });
+      }
+    }
+    // Points of interest.
+    for (const p of st.pois) {
+      if (!p.discovered) continue;
+      let c = this.poiMarks.get(p.id);
+      if (!c) {
+        c = new Container();
+        const icon = new Sprite(this.tex.pois[p.kind]);
+        icon.anchor.set(0.5);
+        icon.scale.set(0.5);
+        const label = new Text({
+          text: p.name,
+          style: { fontFamily: 'system-ui, -apple-system, sans-serif', fontSize: 11, fill: 0xe8eef0, fontWeight: '600', stroke: { color: 0x000000, width: 3 } },
+          resolution: 3,
+        });
+        label.anchor.set(0.5, 0);
+        label.position.set(0, 14);
+        c.addChild(icon, label);
+        this.markerL.addChild(c);
+        this.poiMarks.set(p.id, c);
+      }
+      c.position.set((p.x + 0.5) * TILE, (p.y + 0.5) * TILE);
+      c.scale.set(Math.max(0.8, Math.min(2.6, k * 0.9)));
+      c.alpha = p.yield > 0 ? 1 : 0.45;
+    }
+    // Missions: route, site and landing zone.
+    const seenM = new Set<number>();
+    for (const m of st.missions) {
+      const live = ACTIVE.includes(m.status) || m.status === 'proposed';
+      if (!live) continue;
+      seenM.add(m.id);
+      const sx = (m.siteX + 0.5) * TILE;
+      const sy = (m.siteY + 0.5) * TILE;
+      const col = m.status === 'proposed' ? 0x8fb3d9 : m.contact ? 0xffc94a : 0xff8a5a;
+      const heli = st.buildings.find((b) => b.def === 'helipad');
+      if (heli && m.status !== 'proposed') {
+        const hx = (heli.x + 1.5) * TILE;
+        const hy = (heli.y + 1.5) * TILE;
+        const lx = (m.lzX + 0.5) * TILE;
+        const ly = (m.lzY + 0.5) * TILE;
+        const len = Math.hypot(lx - hx, ly - hy);
+        const dash = 14 * k;
+        for (let d = 0; d < len; d += dash * 2) {
+          const a = d / len;
+          const b2 = Math.min(1, (d + dash) / len);
+          g.moveTo(hx + (lx - hx) * a, hy + (ly - hy) * a).lineTo(hx + (lx - hx) * b2, hy + (ly - hy) * b2);
+        }
+        g.stroke({ color: col, width: 2 * k, alpha: 0.7 });
+        if (m.useAircraft) {
+          g.circle(lx, ly, 1.6 * TILE).stroke({ color: 0xffdd66, width: 2.5 * k, alpha: 0.9 });
+          g.moveTo(lx - 0.6 * TILE, ly).lineTo(lx + 0.6 * TILE, ly).moveTo(lx, ly - 0.6 * TILE).lineTo(lx, ly + 0.6 * TILE).stroke({ color: 0xffdd66, width: 2 * k });
+        }
+      }
+      const pulse = 1 + Math.sin(this.time * 3) * 0.08;
+      g.circle(sx, sy, 6 * TILE * pulse).stroke({ color: col, width: 2.5 * k, alpha: 0.8 });
+      let label = this.missionLabels.get(m.id);
+      if (!label) {
+        label = new Text({
+          text: '',
+          style: { fontFamily: 'system-ui, -apple-system, sans-serif', fontSize: 12, fill: 0xffffff, fontWeight: '700', stroke: { color: 0x000000, width: 4 } },
+          resolution: 3,
+        });
+        label.anchor.set(0.5, 1);
+        this.markerL.addChild(label);
+        this.missionLabels.set(m.id, label);
+      }
+      const text = this.missionLabel(m);
+      if (label.text !== text) label.text = text;
+      label.position.set(sx, sy - 6 * TILE * pulse - 4 * k);
+      label.scale.set(Math.max(0.8, Math.min(3, k)));
+      // Last known position when silent.
+      let lk = this.lastKnown.get(m.id);
+      if (!m.contact && ['onsite', 'extract', 'outbound'].includes(m.status)) {
+        if (!lk) {
+          lk = new Text({
+            text: '?',
+            style: { fontFamily: 'system-ui, -apple-system, sans-serif', fontSize: 22, fill: 0xff8a5a, fontWeight: '800', stroke: { color: 0x000000, width: 4 } },
+            resolution: 3,
+          });
+          lk.anchor.set(0.5);
+          this.markerL.addChild(lk);
+          this.lastKnown.set(m.id, lk);
+        }
+        lk.visible = true;
+        lk.position.set(m.lastKnownX * TILE, m.lastKnownY * TILE);
+        lk.scale.set(Math.max(0.8, Math.min(3, k)) * (1 + Math.sin(this.time * 4) * 0.1));
+      } else if (lk) lk.visible = false;
+    }
+    for (const [id, t] of this.missionLabels)
+      if (!seenM.has(id)) {
+        t.destroy();
+        this.missionLabels.delete(id);
+        this.lastKnown.get(id)?.destroy();
+        this.lastKnown.delete(id);
+      }
   }
 
   private spawnTrail(x: number, y: number): void {
@@ -599,21 +851,23 @@ export class View {
     for (const a of st.aircraft) {
       seen.add(a.id);
       let g = this.air.get(a.id);
+      const isSamson = a.kind === 'samson';
       if (!g) {
         const body = new Container();
-        const hull = new Sprite(sh.body);
+        const hull = new Sprite(isSamson ? sh.body : this.tex.valkyrie!.body);
         hull.anchor.set(0.5);
         body.addChild(hull);
         const rotors: Sprite[] = [];
-        for (const oy of [-0.36, 0.36]) {
-          const r = new Sprite(sh.rotor);
-          r.anchor.set(0.5);
-          r.position.set(0, oy * 200);
-          r.scale.set(1.25);
-          body.addChild(r);
-          rotors.push(r);
-        }
-        const shadow = new Sprite(sh.shadow);
+        if (isSamson)
+          for (const oy of [-0.36, 0.36]) {
+            const r = new Sprite(sh.rotor);
+            r.anchor.set(0.5);
+            r.position.set(0, oy * 200);
+            r.scale.set(1.25);
+            body.addChild(r);
+            rotors.push(r);
+          }
+        const shadow = new Sprite(isSamson ? sh.shadow : this.tex.valkyrie!.shadow);
         shadow.anchor.set(0.5);
         const beacon = new Sprite(this.tex.soft);
         beacon.anchor.set(0.5);
@@ -626,16 +880,18 @@ export class View {
         g = { body, shadow, rotors, beacon };
         this.air.set(a.id, g);
       }
-      const scale = (4 * TILE) / 240 * (1 + a.alt * 0.35);
+      const size = isSamson ? 3.6 : 6.5;
+      const texW = isSamson ? 240 : 320;
+      const scale = ((size * TILE) / texW) * (1 + a.alt * 0.35);
       const lift = a.alt * 3 * TILE;
       g.body.position.set(a.x * TILE, a.y * TILE - lift);
       g.body.rotation = a.heading;
       g.body.scale.set(scale);
       g.shadow.position.set(a.x * TILE + lift * 0.6, a.y * TILE + lift * 0.2);
       g.shadow.rotation = a.heading;
-      g.shadow.scale.set((4 * TILE) / 240);
+      g.shadow.scale.set((size * TILE) / texW);
       g.shadow.alpha = 0.6 - a.alt * 0.3;
-      const spin = a.phase === 'landed' && a.t > 15 ? 6 : 40;
+      const spin = a.phase === 'parked' ? 0 : a.phase === 'landed' && a.t > 15 ? 6 : 40;
       for (const r of g.rotors) r.rotation += dt * spin;
       g.beacon.position.copyFrom(g.body.position);
       g.beacon.alpha = Math.sin(this.time * 5) > 0.3 ? 1 : 0.1;

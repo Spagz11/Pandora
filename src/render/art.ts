@@ -765,6 +765,86 @@ function drawBuilding(id: string): HTMLCanvasElement {
       crate(ctx, 56, 52, 18, '#d0a040');
       break;
     }
+    case 'helipad': {
+      ctx.fillStyle = 'rgba(0,0,0,0.3)';
+      ctx.beginPath();
+      ctx.arc(W / 2 + 4, H / 2 + 6, W * 0.47, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#4f5457';
+      ctx.beginPath();
+      ctx.arc(W / 2, H / 2, W * 0.47, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#25282a';
+      ctx.lineWidth = 4;
+      ctx.stroke();
+      ctx.strokeStyle = '#e8e8e2';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.arc(W / 2, H / 2, W * 0.36, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([10, 8]);
+      ctx.strokeStyle = '#e0b330';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(W / 2, H / 2, W * 0.43, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      for (let k = 0; k < 8; k++) {
+        const a = (k / 8) * Math.PI * 2;
+        ctx.fillStyle = k % 2 ? '#7fe0ff' : '#ffdd66';
+        ctx.beginPath();
+        ctx.arc(W / 2 + Math.cos(a) * W * 0.43, H / 2 + Math.sin(a) * H * 0.43, 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Radio mast at the edge.
+      ctx.fillStyle = '#2b2f33';
+      ctx.fillRect(W - 30, 8, 18, 18);
+      ctx.strokeStyle = '#9aa3ad';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(W - 21, 8);
+      ctx.lineTo(W - 21, -4);
+      ctx.stroke();
+      ctx.fillStyle = '#ff4040';
+      ctx.beginPath();
+      ctx.arc(W - 21, 14, 3, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
+    case 'relay': {
+      ctx.fillStyle = 'rgba(0,0,0,0.35)';
+      ctx.beginPath();
+      ctx.ellipse(W / 2 + 5, H / 2 + 7, 22, 16, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#8a939c';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(W / 2 - 16, H / 2 - 16, 32, 32);
+      ctx.beginPath();
+      ctx.moveTo(W / 2 - 16, H / 2 - 16);
+      ctx.lineTo(W / 2 + 16, H / 2 + 16);
+      ctx.moveTo(W / 2 + 16, H / 2 - 16);
+      ctx.lineTo(W / 2 - 16, H / 2 + 16);
+      ctx.stroke();
+      ctx.fillStyle = '#3a3f45';
+      ctx.beginPath();
+      ctx.arc(W / 2, H / 2, 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ff4040';
+      ctx.beginPath();
+      ctx.arc(W / 2, H / 2, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(127,224,255,0.7)';
+      ctx.lineWidth = 2;
+      for (const r of [22, 28]) {
+        ctx.beginPath();
+        ctx.arc(W / 2, H / 2, r, -0.6, 0.6);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(W / 2, H / 2, r, Math.PI - 0.6, Math.PI + 0.6);
+        ctx.stroke();
+      }
+      break;
+    }
     case 'floodlight': {
       ctx.fillStyle = 'rgba(0,0,0,0.35)';
       ctx.beginPath();
@@ -1060,4 +1140,226 @@ export function ghostTileTexture(): Texture {
   ctx.fillStyle = 'rgba(255,255,255,1)';
   ctx.fillRect(0, 0, PX, PX);
   return tex(c);
+}
+
+/* ------------------------------------------------------- Phase 2 art */
+
+/** Delta-wing supply shuttle, facing +x. */
+export function valkyrieTextures(): { body: Texture; shadow: Texture } {
+  const W = 320;
+  const H = 240;
+  const draw = (shadow: boolean) => {
+    const [c, ctx] = canvas(W, H);
+    const fill = (col: string) => (shadow ? 'rgba(0,0,0,0.35)' : col);
+    ctx.beginPath();
+    ctx.moveTo(W * 0.95, H / 2);
+    ctx.lineTo(W * 0.55, H * 0.36);
+    ctx.lineTo(W * 0.18, H * 0.06);
+    ctx.lineTo(W * 0.08, H * 0.08);
+    ctx.lineTo(W * 0.14, H * 0.4);
+    ctx.lineTo(W * 0.05, H * 0.44);
+    ctx.lineTo(W * 0.05, H * 0.56);
+    ctx.lineTo(W * 0.14, H * 0.6);
+    ctx.lineTo(W * 0.08, H * 0.92);
+    ctx.lineTo(W * 0.18, H * 0.94);
+    ctx.lineTo(W * 0.55, H * 0.64);
+    ctx.closePath();
+    ctx.fillStyle = fill('#c9ccd0');
+    ctx.fill();
+    if (!shadow) {
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = '#2a2d31';
+      ctx.stroke();
+      ctx.fillStyle = '#8d9399';
+      ctx.beginPath();
+      ctx.moveTo(W * 0.9, H / 2);
+      ctx.lineTo(W * 0.45, H * 0.42);
+      ctx.lineTo(W * 0.12, H * 0.46);
+      ctx.lineTo(W * 0.12, H * 0.54);
+      ctx.lineTo(W * 0.45, H * 0.58);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#2b3a4a';
+      ctx.beginPath();
+      ctx.ellipse(W * 0.82, H / 2, W * 0.05, H * 0.04, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#d06a2e';
+      ctx.fillRect(W * 0.3, H * 0.2, W * 0.08, H * 0.03);
+      ctx.fillRect(W * 0.3, H * 0.77, W * 0.08, H * 0.03);
+      for (const y of [H * 0.47, H * 0.53]) {
+        ctx.fillStyle = '#ffb060';
+        ctx.beginPath();
+        ctx.arc(W * 0.06, y, 5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    return c;
+  };
+  return { body: tex(draw(false)), shadow: tex(draw(true)) };
+}
+
+/** Thanator: black six-legged apex predator with a fanned head crest, facing +x. */
+export function thanatorTexture(dead = false): Texture {
+  const W = 120;
+  const H = 80;
+  const [c, ctx] = canvas(W, H);
+  const cy = H / 2;
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.beginPath();
+  ctx.ellipse(W / 2 + 4, cy + 6, 46, 20, 0, 0, Math.PI * 2);
+  ctx.fill();
+  // Legs.
+  ctx.strokeStyle = '#121418';
+  ctx.lineWidth = 6;
+  ctx.lineCap = 'round';
+  for (const lx of [36, 58, 80]) {
+    for (const s of [-1, 1]) {
+      ctx.beginPath();
+      ctx.moveTo(lx, cy + s * 8);
+      ctx.quadraticCurveTo(lx + 6, cy + s * 22, lx - 4, cy + s * 30);
+      ctx.stroke();
+    }
+  }
+  // Tail.
+  ctx.lineWidth = 7;
+  ctx.beginPath();
+  ctx.moveTo(24, cy);
+  ctx.quadraticCurveTo(8, cy - 10, 2, cy + 6);
+  ctx.stroke();
+  // Body.
+  ctx.beginPath();
+  ctx.ellipse(W / 2, cy, 40, 15, 0, 0, Math.PI * 2);
+  ctx.fillStyle = '#1b1e24';
+  ctx.fill();
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = '#050608';
+  ctx.stroke();
+  // Red-orange stripes.
+  ctx.strokeStyle = dead ? '#5a2a1a' : '#d0452a';
+  ctx.lineWidth = 3;
+  for (const x of [40, 52, 64, 76]) {
+    ctx.beginPath();
+    ctx.moveTo(x, cy - 12);
+    ctx.quadraticCurveTo(x + 4, cy, x, cy + 12);
+    ctx.stroke();
+  }
+  // Head and crest fan.
+  ctx.fillStyle = '#23262c';
+  ctx.beginPath();
+  ctx.ellipse(W - 22, cy, 14, 10, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#050608';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.fillStyle = dead ? '#4a2a22' : '#b8462e';
+  for (const s of [-1, 1]) {
+    ctx.beginPath();
+    ctx.moveTo(W - 30, cy + s * 4);
+    ctx.lineTo(W - 46, cy + s * 26);
+    ctx.lineTo(W - 34, cy + s * 22);
+    ctx.lineTo(W - 24, cy + s * 9);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.fillStyle = dead ? '#333' : '#7fe0ff';
+  ctx.beginPath();
+  ctx.arc(W - 14, cy - 4, 2, 0, Math.PI * 2);
+  ctx.arc(W - 14, cy + 4, 2, 0, Math.PI * 2);
+  ctx.fill();
+  return tex(c);
+}
+
+const POI_STYLE: Record<string, { ring: string; glyph: (ctx: Ctx, s: number) => void }> = {
+  grove: {
+    ring: '#47ffa0',
+    glyph: (ctx, s) => {
+      ctx.strokeStyle = '#47ffa0';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      for (let t = 0; t < 10; t += 0.2) {
+        const r = 1 + t * 1.3;
+        const x = s / 2 + Math.cos(t) * r;
+        const y = s / 2 + Math.sin(t) * r;
+        if (t === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    },
+  },
+  crash: {
+    ring: '#ffb060',
+    glyph: (ctx, s) => {
+      ctx.strokeStyle = '#ffb060';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.moveTo(s / 2 - 9, s / 2 + 8);
+      ctx.lineTo(s / 2 + 2, s / 2 - 2);
+      ctx.lineTo(s / 2 - 2, s / 2 + 2);
+      ctx.lineTo(s / 2 + 9, s / 2 - 9);
+      ctx.stroke();
+    },
+  },
+  spring: {
+    ring: '#7fe0ff',
+    glyph: (ctx, s) => {
+      ctx.fillStyle = '#7fe0ff';
+      ctx.beginPath();
+      ctx.moveTo(s / 2, s / 2 - 10);
+      ctx.quadraticCurveTo(s / 2 + 9, s / 2 + 2, s / 2, s / 2 + 9);
+      ctx.quadraticCurveTo(s / 2 - 9, s / 2 + 2, s / 2, s / 2 - 10);
+      ctx.fill();
+    },
+  },
+  cave: {
+    ring: '#c0a0ff',
+    glyph: (ctx, s) => {
+      ctx.fillStyle = '#c0a0ff';
+      ctx.beginPath();
+      ctx.arc(s / 2, s / 2 + 6, 10, Math.PI, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#1a1424';
+      ctx.beginPath();
+      ctx.arc(s / 2, s / 2 + 6, 5, Math.PI, 0);
+      ctx.closePath();
+      ctx.fill();
+    },
+  },
+};
+
+export function poiTextures(): Record<string, Texture> {
+  const out: Record<string, Texture> = {};
+  for (const [k, st] of Object.entries(POI_STYLE)) {
+    const S = 48;
+    const [c, ctx] = canvas(S, S);
+    ctx.fillStyle = 'rgba(8,14,18,0.85)';
+    ctx.beginPath();
+    ctx.arc(S / 2, S / 2, 21, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = st.ring;
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+    st.glyph(ctx, S);
+    out[k] = tex(c);
+  }
+  return out;
+}
+
+/** Fog-of-war mask: one pixel per tile, upscaled with smoothing for soft edges. */
+export function fogCanvas(w: number, h: number): HTMLCanvasElement {
+  return canvas(w, h)[0];
+}
+
+export function paintFog(c: HTMLCanvasElement, explored: Uint8Array, w: number, h: number): void {
+  const ctx = c.getContext('2d')!;
+  const img = ctx.createImageData(w, h);
+  const d = img.data;
+  for (let i = 0; i < w * h; i++) {
+    const o = i * 4;
+    d[o] = 6;
+    d[o + 1] = 12;
+    d[o + 2] = 16;
+    d[o + 3] = explored[i] ? 0 : 228;
+  }
+  ctx.putImageData(img, 0, 0);
 }
