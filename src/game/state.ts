@@ -6,7 +6,7 @@ import { generateWorld, idx, inBounds, rebuildCosts, refreshTile, reveal, T, V, 
 
 export type Tone = 'info' | 'good' | 'warn' | 'bad';
 
-export type TaskKind = 'wander' | 'sleep' | 'eat' | 'filter' | 'work' | 'build' | 'cut' | 'flee' | 'relax' | 'disembark' | 'board' | 'mission';
+export type TaskKind = 'wander' | 'sleep' | 'eat' | 'filter' | 'work' | 'build' | 'cut' | 'flee' | 'relax' | 'disembark' | 'board' | 'mission' | 'heal' | 'shelter';
 
 export interface Task {
   kind: TaskKind;
@@ -61,6 +61,8 @@ export interface Colonist {
   mission: number;
   /** Game minutes until this colonist can fire again. */
   fireCd: number;
+  /** Untreated wound severity 0..100; caps health until it heals. */
+  injury: number;
 }
 
 export interface Building {
@@ -99,7 +101,7 @@ export interface Aircraft {
   mission?: number;
 }
 
-export type MissionType = 'samples' | 'scout' | 'salvage';
+export type MissionType = 'samples' | 'scout' | 'salvage' | 'contact';
 export type MissionStatus =
   | 'proposed' | 'boarding' | 'outbound' | 'onsite' | 'extract' | 'returning' | 'done' | 'aborted' | 'failed' | 'denied' | 'expired';
 export type Roe = 'avoid' | 'defend' | 'free';
@@ -159,7 +161,7 @@ export interface Mission {
 
 export interface Poi {
   id: number;
-  kind: 'grove' | 'crash' | 'spring' | 'cave';
+  kind: 'grove' | 'crash' | 'spring' | 'cave' | 'village';
   x: number;
   y: number;
   name: string;
@@ -168,13 +170,15 @@ export interface Poi {
   yield: number;
 }
 
+export type AnimalKind = 'thanator' | 'viperwolf' | 'hammerhead';
+
 export interface Animal {
   id: number;
-  kind: 'thanator';
+  kind: AnimalKind;
   x: number;
   y: number;
   hp: number;
-  state: 'stalk' | 'charge' | 'attack' | 'flee' | 'dead';
+  state: 'roam' | 'rest' | 'stalk' | 'charge' | 'attack' | 'flee' | 'dead';
   target: number;
   path: number[];
   facing: 1 | -1;
@@ -185,7 +189,76 @@ export interface Animal {
   mission: number;
   fleeX: number;
   fleeY: number;
+  /** Home range centre for wild animals. */
+  homeX: number;
+  homeY: number;
+  /** Pack or herd id (0 = solitary). */
+  pack: number;
+  /** Target is a colonist (default) or a Na'vi. */
+  preyNavi?: boolean;
 }
+
+export type NaviRole = 'chief' | 'tsahik' | 'warleader' | 'healer' | 'hunter' | 'gatherer' | 'warrior';
+
+export interface Navi {
+  id: number;
+  name: string;
+  role: NaviRole;
+  notable: boolean;
+  look: number;
+  x: number;
+  y: number;
+  path: number[];
+  facing: 1 | -1;
+  moving: boolean;
+  hp: number;
+  /** What they're doing right now. */
+  activity: 'home' | 'hunt' | 'gather' | 'watch' | 'raid' | 'trade' | 'visit' | 'flee' | 'patient';
+  tx: number;
+  ty: number;
+  timer: number;
+  group: number;
+  fireCd: number;
+  dead: boolean;
+  hidden: boolean;
+}
+
+export interface ClanMemory {
+  time: number;
+  text: string;
+  delta: number;
+}
+
+export interface Clan {
+  name: string;
+  villageX: number;
+  villageY: number;
+  radius: number;
+  attitude: number;
+  aware: boolean;
+  contacted: boolean;
+  memories: ClanMemory[];
+  /** Grievances accumulated today (shown as one memory line per day). */
+  pending: Record<string, { text: string; delta: number }>;
+  nextRaid: number;
+  nextTrade: number;
+  nextWatch: number;
+  raidActive: number;
+  treesCutCounted: number;
+}
+
+export interface Decision {
+  id: number;
+  kind: 'trade' | 'aid';
+  title: string;
+  text: string;
+  expires: number;
+  give: Partial<Record<ResKey, number>>;
+  get: Partial<Record<ResKey, number>>;
+  navi: number[];
+}
+
+export type Storyteller = 'frontier' | 'planet' | 'reckoning';
 
 export interface LogEntry {
   time: number;
@@ -194,7 +267,12 @@ export interface LogEntry {
   target?: Target;
 }
 
-export type Target = { kind: 'colonist'; id: number } | { kind: 'building'; id: number } | { kind: 'tile'; x: number; y: number };
+export type Target =
+  | { kind: 'colonist'; id: number }
+  | { kind: 'building'; id: number }
+  | { kind: 'navi'; id: number }
+  | { kind: 'animal'; id: number }
+  | { kind: 'tile'; x: number; y: number };
 
 export interface GameState {
   version: number;
@@ -210,6 +288,10 @@ export interface GameState {
   missions: Mission[];
   pois: Poi[];
   animals: Animal[];
+  navi: Navi[];
+  clan: Clan | null;
+  decisions: Decision[];
+  storyteller: Storyteller;
   nextId: number;
   res: Record<ResKey, number>;
   power: { gen: number; use: number; demand: number; stored: number; cap: number; short: boolean };
@@ -221,7 +303,7 @@ export interface GameState {
   flags: Record<string, number>;
 }
 
-export const STORAGE_CAP = { steel: 999, timber: 999, food: 400, filters: 120, samples: 500 };
+export const STORAGE_CAP = { steel: 999, timber: 999, food: 400, filters: 120, samples: 500, medicine: 100 };
 
 export function rngOf(state: GameState): Rng {
   const r = new Rng(0);
@@ -422,6 +504,7 @@ export function makeColonist(state: GameState, rng: Rng, deptId: string, roleIdx
     suffocating: false,
     mission: -1,
     fireCd: 0,
+    injury: 0,
   };
 }
 
@@ -440,8 +523,12 @@ export function newGame(seed: number): GameState {
     missions: [],
     pois: [],
     animals: [],
+    navi: [],
+    clan: null,
+    decisions: [],
+    storyteller: 'planet',
     nextId: 1,
-    res: { steel: 200, timber: 30, food: 90, filters: 30, samples: 0 },
+    res: { steel: 200, timber: 30, food: 90, filters: 30, samples: 0, medicine: 10 },
     power: { gen: 0, use: 0, demand: 0, stored: 0, cap: 0, short: false },
     air: 100,
     jobs: { construction: 2, forestry: 1 },
@@ -489,6 +576,7 @@ const POI_NAMES: Record<Poi['kind'], string[]> = {
   crash: ['Prospector Wreck', 'Lost Survey Drone', 'Downed Cargo Pod', 'Crashed Scorpion'],
   spring: ['Blue Springs', 'Mist Pools', 'Fernwater'],
   cave: ['Hollow Rock', 'Echo Caves', 'Root Caverns'],
+  village: [],
 };
 
 function compass(dx: number, dy: number): string {
@@ -542,10 +630,22 @@ export function migrate(state: GameState): void {
   state.pois ??= [];
   state.animals ??= [];
   state.res.samples ??= 0;
+  state.res.medicine ??= 10;
   state.power.demand ??= 0;
+  state.navi ??= [];
+  state.clan ??= null;
+  state.decisions ??= [];
+  state.storyteller ??= 'planet';
   for (const c of state.colonists) {
     c.mission ??= -1;
     c.fireCd ??= 0;
+    c.injury ??= 0;
+    c.skills.social ??= 3;
+  }
+  for (const a of state.animals) {
+    a.homeX ??= a.x;
+    a.homeY ??= a.y;
+    a.pack ??= 0;
   }
   if (!wd.explored || wd.explored.length !== wd.w * wd.h) {
     wd.explored = new Uint8Array(wd.w * wd.h);

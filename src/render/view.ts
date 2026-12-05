@@ -1,16 +1,18 @@
-import { Application, Container, Graphics, Sprite, Text, Texture, TilingSprite } from 'pixi.js';
+import { Application, Container, Graphics, Sprite, Text, Texture } from 'pixi.js';
 import { TILE } from '../game/constants';
 import { BUILDINGS } from '../game/defs';
-import { hash2 } from '../game/rng';
-import { canPlace, colonistById, buildingById, sunlight, type Colonist, type GameState, type Mission, type Target, type Tone } from '../game/state';
 import { ACTIVE, MISSION_NAMES, missionById } from '../game/missions';
+import { hash2 } from '../game/rng';
+import { buildingById, canPlace, colonistById, sunlight, type Colonist, type GameState, type Mission, type Target, type Tone } from '../game/state';
 import { idx, T, V } from '../game/world';
 import * as art from './art';
+import { makeGround, type Ground } from './ground';
 
 const CH = 16;
-const SCALE = TILE / art.PX;
+const BSCALE = TILE / art.BPX;
 
 interface Chunk {
+  decor: Container;
   veg: Container;
   glow: Container;
   x0: number;
@@ -26,6 +28,14 @@ interface PawnGfx {
   label: Text;
   lamp: Sprite;
   trailT: number;
+  hurt: Graphics;
+}
+
+interface NaviGfx {
+  root: Container;
+  body: Sprite;
+  label: Text;
+  glow: Sprite;
 }
 
 interface BuildingGfx {
@@ -41,21 +51,18 @@ interface AircraftGfx {
   shadow: Sprite;
   rotors: Sprite[];
   beacon: Sprite;
+  size: number;
+  texW: number;
 }
 
-interface AnimalGfx {
-  sprite: Sprite;
-  alive: Texture;
-  dead: Texture;
-}
-
-interface Tracer {
+interface Bolt {
   x1: number;
   y1: number;
   x2: number;
   y2: number;
   hit: boolean;
   life: number;
+  arrow: boolean;
 }
 
 interface Bubble {
@@ -77,34 +84,31 @@ export interface Camera {
 
 const TONE_BG: Record<Tone, number> = { info: 0x1c2430, good: 0x1d3a2a, warn: 0x4a3a12, bad: 0x521c1c };
 const TONE_EDGE: Record<Tone, number> = { info: 0x8fb3d9, good: 0x6fd49a, warn: 0xffc94a, bad: 0xff6b6b };
+const FONT = 'system-ui, -apple-system, sans-serif';
 
 export class View {
   app: Application;
   state!: GameState;
+  assets: art.Assets;
   cam: Camera = { x: 0, y: 0, zoom: 1 };
   world = new Container();
   private groundL = new Container();
+  private ground: Ground | null = null;
+  private decorL = new Container();
   private bldL = new Container();
   private vegL = new Container();
   private markL = new Container();
   private pawnL = new Container();
+  private fxG = new Graphics();
   private airShadowL = new Container();
   private airL = new Container();
   private dark = new Sprite(Texture.WHITE);
   private lightL = new Container();
-  private fxG = new Graphics();
   private fogSprite = new Sprite();
   private fogCanvas: HTMLCanvasElement | null = null;
   private fogVer = -1;
   private markerL = new Container();
   private markerG = new Graphics();
-  private poiMarks = new Map<number, Container>();
-  private missionLabels = new Map<number, Text>();
-  private lastKnown = new Map<number, Text>();
-  private animals = new Map<number, AnimalGfx>();
-  private tracers: Tracer[] = [];
-  /** Draw radio coverage circles (Missions screen open). */
-  showRadio = false;
   private bubbleL = new Container();
   private overlayL = new Container();
 
@@ -113,9 +117,15 @@ export class View {
   private vegShadow = new Uint8Array(0);
   private marks = new Map<number, Sprite>();
   private pawns = new Map<number, PawnGfx>();
+  private navis = new Map<number, NaviGfx>();
+  private animals = new Map<number, Sprite>();
   private blds = new Map<number, BuildingGfx>();
   private air = new Map<number, AircraftGfx>();
   private bubbles = new Map<string, Bubble>();
+  private poiMarks = new Map<number, Container>();
+  private missionLabels = new Map<number, Text>();
+  private lastKnown = new Map<number, Text>();
+  private bolts: Bolt[] = [];
   private trails: Trail[] = [];
   private trailPool: Sprite[] = [];
   private selRing = new Sprite();
@@ -123,25 +133,15 @@ export class View {
   private ghostSprite = new Sprite();
   private ghostTiles = new Graphics();
 
-  private tex = {
-    trees: [] as Texture[],
-    giant: Texture.EMPTY,
-    bushes: [] as Texture[],
-    glowPlants: [] as Texture[],
-    boulders: [] as Texture[],
-    soft: Texture.EMPTY,
-    specks: [] as Texture[],
-    mark: Texture.EMPTY,
-    sel: Texture.EMPTY,
-    shuttle: null as null | { body: Texture; rotor: Texture; shadow: Texture },
-    valkyrie: null as null | { body: Texture; shadow: Texture },
-    thanator: Texture.EMPTY,
-    thanatorDead: Texture.EMPTY,
-    pois: {} as Record<string, Texture>,
-    detail: Texture.EMPTY,
-  };
-  buildingArt: Record<string, art.BuildingArt> = {};
+  private soft: Texture;
+  private specks: Texture[];
+  private markTex: Texture;
+  private poiTex: Record<string, Texture>;
 
+  /** Draw radio coverage circles (Missions screen open). */
+  showRadio = false;
+  /** Draw the clan's territory (Na'vi screen open). */
+  showTerritory = false;
   selected: Target | null = null;
   ghostDef: string | null = null;
   ghostAt = { x: 0, y: 0, ok: false, reason: '' };
@@ -151,78 +151,55 @@ export class View {
 
   constructor(app: Application) {
     this.app = app;
-    this.tex.trees = art.treeTextures();
-    this.tex.giant = art.giantTreeTexture();
-    this.tex.bushes = art.bushTextures();
-    this.tex.glowPlants = art.glowPlantTextures();
-    this.tex.boulders = art.boulderTextures();
-    this.tex.soft = art.softGlowTexture();
-    this.tex.specks = art.glowSpeckTextures();
-    this.tex.mark = art.markTexture();
-    this.tex.sel = art.selectionTexture();
-    this.tex.shuttle = art.shuttleTextures();
-    this.tex.detail = art.detailTexture();
-    this.tex.valkyrie = art.valkyrieTextures();
-    this.tex.thanator = art.thanatorTexture();
-    this.tex.thanatorDead = art.thanatorTexture(true);
-    this.tex.pois = art.poiTextures();
-    this.buildingArt = art.buildingArt();
-
+    this.assets = art.loadAssets(Object.values(BUILDINGS).map((b) => ({ id: b.id, w: b.w, h: b.h })));
+    this.soft = art.softGlowTexture();
+    this.specks = art.glowSpeckTextures();
+    this.markTex = art.markTexture();
+    this.poiTex = art.poiTextures();
     this.lightL.blendMode = 'add';
     for (const l of [
-      this.groundL, this.bldL, this.vegL, this.markL, this.pawnL, this.fxG, this.airShadowL, this.airL, this.dark, this.lightL,
-      this.fogSprite, this.markerL, this.bubbleL, this.overlayL,
+      this.groundL, this.decorL, this.bldL, this.vegL, this.markL, this.pawnL, this.fxG, this.airShadowL, this.airL, this.dark,
+      this.lightL, this.fogSprite, this.markerL, this.bubbleL, this.overlayL,
     ])
       this.world.addChild(l);
-    this.selRing.texture = this.tex.sel;
+    this.selRing.texture = art.selectionTexture();
     this.selRing.anchor.set(0.5);
     this.selRing.visible = false;
     this.overlayL.addChild(this.ghostTiles, this.ghost, this.selRing);
     this.ghost.addChild(this.ghostSprite);
-    this.markerL.addChild(this.markerG);
     this.ghost.visible = false;
+    this.markerL.addChild(this.markerG);
     app.stage.addChild(this.world);
+  }
+
+  get buildingArt(): Record<string, art.BuildingArt> {
+    return this.assets.buildings;
   }
 
   /** Rebuilds every display object for a (new or loaded) game state. */
   setState(state: GameState): void {
     this.state = state;
     const wd = state.world;
-    for (const l of [this.groundL, this.bldL, this.vegL, this.markL, this.pawnL, this.airShadowL, this.airL, this.lightL, this.bubbleL])
+    for (const l of [this.groundL, this.decorL, this.bldL, this.vegL, this.markL, this.pawnL, this.airShadowL, this.airL, this.lightL, this.bubbleL])
       l.removeChildren().forEach((c) => c.destroy({ children: true }));
     for (const c of this.markerL.removeChildren()) if (c !== this.markerG) c.destroy({ children: true });
     this.markerL.addChild(this.markerG);
-    this.poiMarks.clear();
-    this.missionLabels.clear();
-    this.lastKnown.clear();
-    this.animals.clear();
-    this.tracers = [];
+    for (const m of [this.vegSprites, this.marks, this.pawns, this.navis, this.animals, this.blds, this.air, this.bubbles, this.poiMarks, this.missionLabels, this.lastKnown] as Map<unknown, unknown>[]) m.clear();
+    this.chunks = [];
+    this.bolts = [];
+    this.trails = [];
+    this.trailPool = [];
+
+    this.ground?.mesh.destroy();
+    this.ground = makeGround(wd);
+    this.groundL.addChild(this.ground.mesh);
+
     this.fogCanvas = art.fogCanvas(wd.w, wd.h);
     this.fogVer = -1;
     const fogTex = Texture.from(this.fogCanvas);
     fogTex.source.scaleMode = 'linear';
     this.fogSprite.texture = fogTex;
     this.fogSprite.scale.set(TILE);
-    this.fogSprite.position.set(0, 0);
-    this.chunks = [];
-    this.vegSprites.clear();
-    this.marks.clear();
-    this.pawns.clear();
-    this.blds.clear();
-    this.air.clear();
-    this.bubbles.clear();
-    this.trails = [];
-    this.trailPool = [];
-
-    const groundTex = Texture.from(art.paintGround(wd));
-    groundTex.source.scaleMode = 'linear';
-    const ground = new Sprite(groundTex);
-    ground.scale.set(TILE / 4);
-    this.groundL.addChild(ground);
-    const detail = new TilingSprite({ texture: this.tex.detail, width: wd.w * TILE, height: wd.h * TILE });
-    detail.tileScale.set(0.6);
-    detail.alpha = 0.6;
-    this.groundL.addChild(detail);
 
     this.dark.width = wd.w * TILE;
     this.dark.height = wd.h * TILE;
@@ -233,18 +210,18 @@ export class View {
     const ch = Math.ceil(wd.h / CH);
     for (let cy = 0; cy < ch; cy++)
       for (let cx = 0; cx < cw; cx++) {
-        const c: Chunk = { veg: new Container(), glow: new Container(), x0: cx * CH, y0: cy * CH };
+        const c: Chunk = { decor: new Container(), veg: new Container(), glow: new Container(), x0: cx * CH, y0: cy * CH };
+        this.decorL.addChild(c.decor);
         this.vegL.addChild(c.veg);
         this.lightL.addChild(c.glow);
         this.chunks.push(c);
       }
     this.vegShadow = new Uint8Array(wd.veg);
+    for (let y = 0; y < wd.h; y++) for (let x = 0; x < wd.w; x++) this.addDecor(x, y);
     for (let y = 0; y < wd.h; y++) for (let x = 0; x < wd.w; x++) this.addVeg(x, y);
 
-    const cxW = (wd.w / 2) * TILE;
-    const cyW = (wd.h / 2) * TILE;
-    this.cam.x = cxW;
-    this.cam.y = cyW;
+    this.cam.x = (wd.w / 2) * TILE;
+    this.cam.y = (wd.h / 2) * TILE;
     this.cam.zoom = 1;
     this.selected = null;
   }
@@ -254,57 +231,99 @@ export class View {
     return this.chunks[Math.floor(y / CH) * cw + Math.floor(x / CH)];
   }
 
+  private place(st: art.SpriteTex, x: number, y: number, mul = 1, flip = false): Sprite {
+    const s = new Sprite(st.tex);
+    s.anchor.set(st.ax, st.ay);
+    s.position.set(x, y);
+    s.scale.set(st.scale * mul * (flip ? -1 : 1), st.scale * mul);
+    return s;
+  }
+
+  private glowAt(chunk: Chunk, x: number, y: number, scale: number, tint: number, alpha: number, tex = this.soft): Sprite {
+    const s = new Sprite(tex);
+    s.anchor.set(0.5);
+    s.position.set(x, y);
+    s.scale.set(scale);
+    s.tint = tint;
+    s.alpha = alpha;
+    s.blendMode = 'add';
+    chunk.glow.addChild(s);
+    return s;
+  }
+
+  /** Ground cover: grass, flowers, mushrooms, pebbles, fallen logs. Purely decorative. */
+  private addDecor(x: number, y: number): void {
+    const wd = this.state.world;
+    const i = idx(wd.w, x, y);
+    const t = wd.terrain[i];
+    if (t !== T.Floor && t !== T.Moss && t !== T.Mud) return;
+    const v = wd.veg[i];
+    if (v === V.Tree || v === V.Giant || v === V.Boulder) return;
+    const a = this.assets;
+    const chunk = this.chunkAt(x, y);
+    const h1 = hash2(x, y, 101);
+    const count = h1 < (t === T.Moss ? 0.45 : 0.55) ? 1 + (h1 < 0.15 ? 1 : 0) : 0;
+    for (let k = 0; k < count; k++) {
+      const h = hash2(x * 3 + k, y * 5 - k, 202);
+      const px = (x + 0.15 + hash2(x, y + k, 303) * 0.7) * TILE;
+      const py = (y + 0.15 + hash2(x + k, y, 404) * 0.7) * TILE;
+      const pool = t === T.Moss ? a.decorMoss : a.decorFloor;
+      const st = pool[Math.floor(h * pool.length)];
+      chunk.decor.addChild(this.place(st, px, py, 0.8 + hash2(x, y, 505) * 0.4, h > 0.5));
+      // Glowing mushrooms and flowers after dark.
+      if (st === a.decorMoss[1] || st === a.decorFloor[6]) this.glowAt(chunk, px, py, 0.22, st === a.decorMoss[1] ? 0x3cf0e0 : 0xc070ff, 0.75);
+    }
+    if (t === T.Floor && v === V.None && hash2(x, y, 606) < 0.006) {
+      const lg = a.logs[Math.floor(hash2(x, y, 707) * a.logs.length)];
+      chunk.decor.addChild(this.place(lg, (x + 0.5) * TILE, (y + 0.5) * TILE));
+    }
+    if (t === T.Moss && hash2(x, y, 31) < 0.08) this.glowAt(chunk, (x + 0.5) * TILE, (y + 0.5) * TILE, 0.16 + hash2(x, y, 32) * 0.12, 0x3cf0c8, 0.55);
+  }
+
   private addVeg(x: number, y: number): void {
     const wd = this.state.world;
     const i = idx(wd.w, x, y);
     const v = wd.veg[i];
+    if (!v) return;
     const vv = wd.vvar[i];
+    const a = this.assets;
     const chunk = this.chunkAt(x, y);
     const list: Sprite[] = [];
-    const px = (x + 0.5) * TILE + ((vv % 7) - 3) * 1.2;
-    const py = (y + 0.5) * TILE + (((vv >> 3) % 7) - 3) * 1.2;
-    const add = (t: Texture, scale: number, glow = false, tint = 0xffffff, alpha = 1) => {
-      const s = new Sprite(t);
-      s.anchor.set(0.5);
-      s.position.set(px, py);
-      s.scale.set(scale);
-      s.tint = tint;
-      s.alpha = alpha;
-      if (glow) {
-        s.blendMode = 'add';
-        chunk.glow.addChild(s);
-      } else chunk.veg.addChild(s);
-      list.push(s);
-      return s;
-    };
+    const px = (x + 0.5) * TILE + ((vv % 7) - 3) * 1.3;
+    const py = (y + 0.5) * TILE + (((vv >> 3) % 7) - 3) * 1.3;
+    const flip = (vv & 64) !== 0;
     const glowTints = [0x34e0d0, 0x6a8bff, 0xd05cff, 0x47ffa0];
+    const add = (s: Sprite) => {
+      chunk.veg.addChild(s);
+      list.push(s);
+    };
+    const glow = (s: Sprite) => list.push(s);
     switch (v) {
       case V.Tree: {
-        const s = 0.42 + (vv % 5) * 0.025;
-        add(this.tex.trees[vv % this.tex.trees.length], s);
-        if (vv % 3 === 0) add(this.tex.specks[vv % 4], s * 1.05, true, glowTints[(vv >> 2) % 4], 0.85);
+        const st = a.trees[vv % a.trees.length];
+        const mul = 1.15 + (vv % 5) * 0.07;
+        add(this.place(st, px, py + TILE * 0.35, mul, flip));
+        if (vv % 3 === 0) glow(this.glowAt(chunk, px, py - TILE * 0.55, 0.5 * mul, glowTints[(vv >> 2) % 4], 0.8, this.specks[vv % 4]));
         break;
       }
       case V.Giant:
-        add(this.tex.giant, 0.55);
-        add(this.tex.specks[vv % 4], 1.55, true, 0x34e0d0, 1);
-        add(this.tex.soft, 2.2, true, 0x2a6cff, 0.35);
+        add(this.place(a.giant, px, py, 1));
+        glow(this.glowAt(chunk, px, py, 1.7, 0x34e0d0, 1, this.specks[vv % 4]));
+        glow(this.glowAt(chunk, px, py, 2.6, 0x2a6cff, 0.35));
         break;
       case V.Bush:
-        add(this.tex.bushes[vv % this.tex.bushes.length], 0.5 + (vv % 4) * 0.05);
+        add(this.place(a.ferns[vv % a.ferns.length], px, py, 0.85 + (vv % 4) * 0.08, flip));
         break;
       case V.Glow: {
-        add(this.tex.glowPlants[vv % 3], 0.55);
-        const tint = [0xff7a3a, 0xff5ce8, 0x3affe8][vv % 3];
-        add(this.tex.soft, 0.55, true, tint, 0.9);
+        add(this.place(a.spirals[vv % a.spirals.length], px, py, 0.95, flip));
+        const tint = [0xff7a3a, 0xff5ce8, 0x3affe8, 0xffb03a][vv % 4];
+        glow(this.glowAt(chunk, px, py, 0.6, tint, 0.9));
         break;
       }
       case V.Boulder:
-        add(this.tex.boulders[vv % 4], 0.46 + (vv % 3) * 0.04);
+        add(this.place(a.boulders[vv % a.boulders.length], px, py, 0.9 + (vv % 3) * 0.08, flip));
         break;
     }
-    // Glowing moss speckles.
-    if (wd.terrain[i] === T.Moss && hash2(x, y, 31) < 0.07) add(this.tex.soft, 0.18 + (vv % 4) * 0.04, true, 0x3cf0c8, 0.6);
     if (list.length) this.vegSprites.set(i, list);
   }
 
@@ -315,17 +334,13 @@ export class View {
     this.vegSprites.delete(i);
   }
 
-  /** Shows a speech/status bubble over a colonist, building or tile. */
+  /** Shows a speech/status bubble over a colonist, building, Na'vi or tile. */
   bubble(target: Target, text: string, tone: Tone = 'info'): void {
     const key = target.kind === 'tile' ? `t${target.x},${target.y}` : `${target.kind[0]}${target.id}`;
     const old = this.bubbles.get(key);
     if (old) old.root.destroy({ children: true });
     const root = new Container();
-    const label = new Text({
-      text,
-      style: { fontFamily: 'system-ui, -apple-system, sans-serif', fontSize: 13, fill: 0xf2f4f6, fontWeight: '600', wordWrap: true, wordWrapWidth: 200 },
-      resolution: 3,
-    });
+    const label = new Text({ text, style: { fontFamily: FONT, fontSize: 13, fill: 0xf2f4f6, fontWeight: '600', wordWrap: true, wordWrapWidth: 200 }, resolution: 3 });
     const pad = 6;
     const bg = new Graphics()
       .roundRect(-label.width / 2 - pad, -label.height - pad * 2 - 6, label.width + pad * 2, label.height + pad * 2, 7)
@@ -344,41 +359,84 @@ export class View {
 
   /** Gunfire tracer between two tile positions. */
   shot(x1: number, y1: number, x2: number, y2: number, hit: boolean): void {
-    this.tracers.push({ x1: x1 * TILE, y1: y1 * TILE - 10, x2: x2 * TILE + (hit ? 0 : (Math.random() - 0.5) * 30), y2: y2 * TILE + (hit ? 0 : (Math.random() - 0.5) * 30), hit, life: 0.14 });
+    const j = hit ? 0 : 30;
+    this.bolts.push({ x1: x1 * TILE, y1: y1 * TILE - 10, x2: x2 * TILE + (Math.random() - 0.5) * j, y2: y2 * TILE + (Math.random() - 0.5) * j, hit, life: 0.14, arrow: false });
+  }
+
+  /** A Na'vi arrow in flight. */
+  arrow(x1: number, y1: number, x2: number, y2: number, hit: boolean): void {
+    const j = hit ? 0 : 40;
+    this.bolts.push({ x1: x1 * TILE, y1: y1 * TILE - 20, x2: x2 * TILE + (Math.random() - 0.5) * j, y2: y2 * TILE + (Math.random() - 0.5) * j, hit, life: 0.45, arrow: true });
   }
 
   private targetPos(t: Target): { x: number; y: number; h: number } | null {
-    if (t.kind === 'colonist') {
-      const c = colonistById(this.state, t.id);
-      if (!c || c.hidden) return null;
-      return { x: c.x * TILE, y: c.y * TILE, h: 20 };
+    const st = this.state;
+    switch (t.kind) {
+      case 'colonist': {
+        const c = colonistById(st, t.id);
+        if (!c || c.hidden) return null;
+        return { x: c.x * TILE, y: c.y * TILE, h: 22 };
+      }
+      case 'building': {
+        const b = buildingById(st, t.id);
+        if (!b) return null;
+        const def = BUILDINGS[b.def];
+        return { x: (b.x + def.w / 2) * TILE, y: b.y * TILE, h: 0 };
+      }
+      case 'navi': {
+        const n = st.navi.find((x) => x.id === t.id);
+        return n && !n.hidden ? { x: n.x * TILE, y: n.y * TILE, h: 40 } : null;
+      }
+      case 'animal': {
+        const a = st.animals.find((x) => x.id === t.id);
+        return a ? { x: a.x * TILE, y: a.y * TILE, h: 16 } : null;
+      }
+      default:
+        return { x: (t.x + 0.5) * TILE, y: t.y * TILE, h: 0 };
     }
-    if (t.kind === 'building') {
-      const b = buildingById(this.state, t.id);
-      if (!b) return null;
-      const def = BUILDINGS[b.def];
-      return { x: (b.x + def.w / 2) * TILE, y: b.y * TILE, h: 0 };
-    }
-    return { x: (t.x + 0.5) * TILE, y: t.y * TILE, h: 0 };
+  }
+
+  private explored(x: number, y: number): boolean {
+    const wd = this.state.world;
+    const xi = Math.floor(x), yi = Math.floor(y);
+    return xi >= 0 && yi >= 0 && xi < wd.w && yi < wd.h && wd.explored[idx(wd.w, xi, yi)] === 1;
   }
 
   pick(wx: number, wy: number): Target | null {
+    const st = this.state;
     const tx = wx / TILE;
     const ty = wy / TILE;
-    let best: Colonist | null = null;
-    let bd = 0.9 / Math.min(1, Math.max(0.4, this.cam.zoom));
-    for (const c of this.state.colonists) {
-      if (c.hidden) continue;
-      const d = Math.hypot(c.x - tx, c.y - ty + 0.25);
+    const reach = 0.9 / Math.min(1, Math.max(0.4, this.cam.zoom));
+    let best: Target | null = null;
+    let bd = reach;
+    for (const c of st.colonists) {
+      if (c.hidden || !this.pawns.get(c.id)?.root.visible) continue;
+      const d = Math.hypot(c.x - tx, c.y - ty + 0.3);
       if (d < bd) {
         bd = d;
-        best = c;
+        best = { kind: 'colonist', id: c.id };
       }
     }
-    if (best) return { kind: 'colonist', id: best.id };
+    for (const n of st.navi) {
+      if (n.hidden || !this.navis.get(n.id)?.root.visible) continue;
+      const d = Math.hypot(n.x - tx, n.y - ty + 0.6);
+      if (d < bd) {
+        bd = d;
+        best = { kind: 'navi', id: n.id };
+      }
+    }
+    for (const a of st.animals) {
+      if (!this.animals.get(a.id)?.visible) continue;
+      const d = Math.hypot(a.x - tx, a.y - ty) - 0.3;
+      if (d < bd) {
+        bd = d;
+        best = { kind: 'animal', id: a.id };
+      }
+    }
+    if (best) return best;
     const x = Math.floor(tx);
     const y = Math.floor(ty);
-    const wd = this.state.world;
+    const wd = st.world;
     if (x < 0 || y < 0 || x >= wd.w || y >= wd.h) return null;
     const b = wd.bld[idx(wd.w, x, y)];
     if (b >= 0) return { kind: 'building', id: b };
@@ -409,18 +467,18 @@ export class View {
     const gy = Math.floor(this.cam.y / TILE - def.h / 2 + 0.5);
     const chk = canPlace(this.state, this.ghostDef, gx, gy);
     this.ghostAt = { x: gx, y: gy, ok: chk.ok, reason: chk.reason ?? (chk.trees ? `${chk.trees} tree${chk.trees > 1 ? 's' : ''} will be cleared first` : '') };
-    this.ghostSprite.texture = this.buildingArt[this.ghostDef].tex;
-    this.ghostSprite.scale.set(SCALE);
+    this.ghostSprite.texture = this.assets.buildings[this.ghostDef].tex;
+    this.ghostSprite.scale.set(BSCALE);
+    this.ghostSprite.position.set(-art.BPAD * BSCALE, -art.BPAD * BSCALE);
     this.ghost.position.set(gx * TILE, gy * TILE);
-    this.ghost.alpha = 0.7;
-    this.ghostSprite.tint = chk.ok ? 0xb8ffcc : 0xff9a9a;
+    this.ghost.alpha = 0.72;
+    this.ghostSprite.tint = chk.ok ? 0xc8ffd8 : 0xff9a9a;
     this.ghost.visible = true;
     this.ghostTiles.clear();
     this.ghostTiles
       .rect(gx * TILE, gy * TILE, def.w * TILE, def.h * TILE)
-      .fill({ color: chk.ok ? 0x4dff88 : 0xff4d4d, alpha: 0.18 })
+      .fill({ color: chk.ok ? 0x4dff88 : 0xff4d4d, alpha: 0.16 })
       .stroke({ color: chk.ok ? 0x7dffaa : 0xff7d7d, width: 2 / this.cam.zoom, alpha: 0.9 });
-    // Crosshair.
     const cx = this.cam.x;
     const cy = this.cam.y;
     const r = 10 / this.cam.zoom;
@@ -435,13 +493,14 @@ export class View {
     this.clampCamera();
     this.world.scale.set(this.cam.zoom);
     this.world.position.set(s.width / 2 - this.cam.x * this.cam.zoom, s.height / 2 - this.cam.y * this.cam.zoom);
+    this.ground?.setTime(this.time);
 
     // Lighting.
     const sun = sunlight(st.time);
     this.night = 1 - sun;
     const h = (st.time % 1440) / 60;
     const dusk = h > 16 && h < 21 ? Math.max(0, 1 - Math.abs(h - 18.8) / 1.8) : h > 4 && h < 8 ? Math.max(0, 1 - Math.abs(h - 6) / 1.5) : 0;
-    this.dark.alpha = Math.min(0.8, this.night * 0.78 + dusk * 0.18);
+    this.dark.alpha = Math.min(0.8, this.night * 0.76 + dusk * 0.2);
     this.dark.tint = dusk > 0.3 && this.night < 0.6 ? 0x2a1640 : 0x050a1e;
     this.lightL.alpha = Math.min(1, this.night * 1.15);
     this.lightL.visible = this.night > 0.02;
@@ -457,15 +516,16 @@ export class View {
         }
       this.syncMarks();
     }
-    const view = this.visibleTiles(2);
+    const view = this.visibleTiles(3);
+    const showDecor = this.cam.zoom > 0.42;
+    const pulse = 0.85 + Math.sin(this.time * 1.3) * 0.15;
     for (const c of this.chunks) {
       const vis = c.x0 + CH >= view.x0 && c.x0 <= view.x1 && c.y0 + CH >= view.y0 && c.y0 <= view.y1;
       c.veg.visible = vis;
       c.glow.visible = vis;
+      c.decor.visible = vis && showDecor;
+      if (vis) c.glow.alpha = pulse;
     }
-    // Gentle pulsing of the glow layer.
-    const pulse = 0.85 + Math.sin(this.time * 1.3) * 0.15;
-    for (const c of this.chunks) if (c.glow.visible) c.glow.alpha = pulse;
 
     if ((st.flags.fogVer ?? 0) !== this.fogVer && this.fogCanvas) {
       this.fogVer = st.flags.fogVer ?? 0;
@@ -474,6 +534,7 @@ export class View {
     }
     this.syncBuildings();
     this.syncPawns(dt);
+    this.syncNavi();
     this.syncAnimals();
     this.syncAircraft(dt);
     this.syncFx(dt);
@@ -503,10 +564,10 @@ export class View {
       if (!wd.marks[i]) continue;
       seen.add(i);
       if (!this.marks.has(i)) {
-        const s = new Sprite(this.tex.mark);
+        const s = new Sprite(this.markTex);
         s.anchor.set(0.5);
         s.scale.set(0.5);
-        s.position.set(((i % wd.w) + 0.5) * TILE, (Math.floor(i / wd.w) + 0.5) * TILE);
+        s.position.set(((i % wd.w) + 0.5) * TILE, (Math.floor(i / wd.w) + 0.2) * TILE);
         this.markL.addChild(s);
         this.marks.set(i, s);
       }
@@ -527,20 +588,21 @@ export class View {
       let g = this.blds.get(b.id);
       if (!g) {
         const root = new Container();
-        const sprite = new Sprite(this.buildingArt[b.def].tex);
-        sprite.scale.set(SCALE);
+        const sprite = new Sprite(this.assets.buildings[b.def].tex);
+        sprite.scale.set(BSCALE);
+        sprite.position.set(-art.BPAD * BSCALE, -art.BPAD * BSCALE);
         const bar = new Graphics();
         root.addChild(sprite, bar);
         root.position.set(b.x * TILE, b.y * TILE);
         this.bldL.addChild(root);
         g = { root, sprite, bar, built: !b.built };
         if (def.light) {
-          const l = new Sprite(this.tex.soft);
+          const l = new Sprite(this.soft);
           l.anchor.set(0.5);
           l.position.set((b.x + def.w / 2) * TILE, (b.y + def.h / 2) * TILE);
           l.scale.set((def.light * 2 * TILE) / 128);
-          l.tint = b.def === 'floodlight' ? 0xfff2c8 : b.def === 'hydroponics' ? 0xd28cff : 0xffd9a0;
-          l.alpha = b.def === 'floodlight' ? 0.9 : 0.55;
+          l.tint = b.def === 'floodlight' ? 0xfff2c8 : b.def === 'hydroponics' ? 0xd28cff : b.def === 'medbay' ? 0xc8f0ff : 0xffd9a0;
+          l.alpha = b.def === 'floodlight' ? 0.95 : 0.55;
           l.blendMode = 'add';
           this.lightL.addChild(l);
           g.light = l;
@@ -549,8 +611,8 @@ export class View {
       }
       if (g.built !== b.built) {
         g.built = b.built;
-        g.sprite.alpha = b.built ? 1 : 0.45;
-        g.sprite.tint = b.built ? 0xffffff : 0x8fc8ff;
+        g.sprite.alpha = b.built ? 1 : 0.5;
+        g.sprite.tint = b.built ? 0xffffff : 0x9fd0ff;
       }
       g.bar.clear();
       if (!b.built) {
@@ -560,7 +622,6 @@ export class View {
         g.bar.rect(4, def.h * TILE - 8, w - 8, 4).fill({ color: 0x000000, alpha: 0.6 });
         g.bar.rect(4, def.h * TILE - 8, (w - 8) * p, 4).fill({ color: 0x7dd3ff });
       } else if (def.power < 0 && !b.powered) {
-        // Unpowered indicator: flashing red pip.
         if (Math.sin(this.time * 6) > 0) g.bar.circle(def.w * TILE - 8, 8, 5).fill({ color: 0xff4040 });
       }
       if (g.light) g.light.visible = b.built && (b.powered || def.power >= 0);
@@ -573,10 +634,14 @@ export class View {
       }
   }
 
+  private zoomBoost(): number {
+    return Math.max(1, 0.5 / this.cam.zoom);
+  }
+
   private syncPawns(dt: number): void {
     const st = this.state;
-    const zoomBoost = Math.max(1, 0.5 / this.cam.zoom);
-    const labels: PawnGfx[] = [];
+    const boost = this.zoomBoost();
+    const labels: { root: Container; label: Text; sel: boolean }[] = [];
     for (const c of st.colonists) {
       let g = this.pawns.get(c.id);
       if (!g) {
@@ -586,25 +651,22 @@ export class View {
         const corpse = art.pawnTexture(look, false, true);
         const root = new Container();
         const body = new Sprite(masked);
-        body.anchor.set(0.5, 0.85);
-        body.scale.set(0.5);
-        const label = new Text({
-          text: c.name.split(' ')[0],
-          style: { fontFamily: 'system-ui, -apple-system, sans-serif', fontSize: 11, fill: 0xffffff, fontWeight: '600', stroke: { color: 0x000000, width: 3 } },
-          resolution: 3,
-        });
+        body.anchor.set(0.5, 0.9);
+        body.scale.set(art.PAWN_SCALE);
+        const label = new Text({ text: c.name.split(' ')[0], style: { fontFamily: FONT, fontSize: 11, fill: 0xffffff, fontWeight: '600', stroke: { color: 0x000000, width: 3 } }, resolution: 3 });
         label.anchor.set(0.5, 0);
-        label.position.set(0, 4);
-        root.addChild(body, label);
+        label.position.set(0, 3);
+        const hurt = new Graphics();
+        root.addChild(body, hurt, label);
         this.pawnL.addChild(root);
-        const lamp = new Sprite(this.tex.soft);
+        const lamp = new Sprite(this.soft);
         lamp.anchor.set(0.5);
         lamp.scale.set(0.9);
         lamp.tint = 0xcfe8ff;
         lamp.alpha = 0.5;
         lamp.blendMode = 'add';
         this.lightL.addChild(lamp);
-        g = { root, body, masked, bare, corpse, label, lamp, trailT: 0 };
+        g = { root, body, masked, bare, corpse, label, lamp, trailT: 0, hurt };
         this.pawns.set(c.id, g);
       }
       const m = c.mission >= 0 ? missionById(st, c.mission) : undefined;
@@ -614,15 +676,18 @@ export class View {
       if (!g.root.visible) continue;
       const tex = c.dead ? g.corpse : c.indoor && st.air >= 35 ? g.bare : g.masked;
       if (g.body.texture !== tex) g.body.texture = tex;
-      const bob = c.moving && !c.dead ? Math.abs(Math.sin(this.time * 11 + c.id)) * 2.2 : 0;
-      g.root.position.set(c.x * TILE, c.y * TILE + 6);
+      const bob = c.moving && !c.dead ? Math.abs(Math.sin(this.time * 11 + c.id)) * 2 : 0;
+      g.root.position.set(c.x * TILE, c.y * TILE + 8);
       g.body.y = -bob;
-      g.body.scale.x = 0.5 * c.facing;
-      g.root.scale.set(zoomBoost);
-      g.label.visible = this.cam.zoom > 0.8 || (this.selected?.kind === 'colonist' && this.selected.id === c.id);
-      if (g.label.visible) labels.push(g);
+      g.body.scale.x = art.PAWN_SCALE * c.facing;
+      g.root.scale.set(boost);
+      // A red cross over badly hurt colonists.
+      g.hurt.clear();
+      if (!c.dead && c.injury > 30) g.hurt.rect(-2, -40, 4, 10).rect(-5, -37, 10, 4).fill({ color: 0xff4040 });
+      const sel = this.selected?.kind === 'colonist' && this.selected.id === c.id;
+      g.label.visible = this.cam.zoom > 0.8 || sel;
+      if (g.label.visible) labels.push({ root: g.root, label: g.label, sel });
       g.lamp.position.set(c.x * TILE, c.y * TILE);
-      // Glowing footprints at night on living ground.
       if (c.moving && !c.indoor && this.night > 0.4) {
         g.trailT -= dt;
         if (g.trailT <= 0) {
@@ -632,13 +697,12 @@ export class View {
         }
       }
     }
-    this.declutterLabels(labels);
+    this.declutter(labels);
   }
 
   /** Hide name labels that would sit on top of another one. */
-  private declutterLabels(labels: PawnGfx[]): void {
-    const sel = this.selected?.kind === 'colonist' ? this.selected.id : -1;
-    labels.sort((a, b) => (b === this.pawnBySel(sel) ? 1 : 0) - (a === this.pawnBySel(sel) ? 1 : 0) || a.root.y - b.root.y);
+  private declutter(labels: { root: Container; label: Text; sel: boolean }[]): void {
+    labels.sort((a, b) => (b.sel ? 1 : 0) - (a.sel ? 1 : 0) || a.root.y - b.root.y);
     const placed: { x: number; y: number; w: number }[] = [];
     const k = this.cam.zoom;
     for (const g of labels) {
@@ -651,50 +715,194 @@ export class View {
     }
   }
 
-  private pawnBySel(id: number): PawnGfx | undefined {
-    return id >= 0 ? this.pawns.get(id) : undefined;
+  private syncNavi(): void {
+    const st = this.state;
+    const boost = this.zoomBoost();
+    const seen = new Set<number>();
+    for (const n of st.navi) {
+      seen.add(n.id);
+      let g = this.navis.get(n.id);
+      if (!g) {
+        const root = new Container();
+        const body = new Sprite(this.assets.navi[n.look % this.assets.navi.length]);
+        body.anchor.set(0.5, 0.92);
+        body.scale.set(art.NAVI_SCALE);
+        const label = new Text({ text: n.name, style: { fontFamily: FONT, fontSize: 11, fill: 0xbfe8ff, fontWeight: '600', stroke: { color: 0x000000, width: 3 } }, resolution: 3 });
+        label.anchor.set(0.5, 0);
+        label.position.set(0, 3);
+        root.addChild(body, label);
+        this.pawnL.addChild(root);
+        const glow = new Sprite(this.soft);
+        glow.anchor.set(0.5);
+        glow.scale.set(0.55);
+        glow.tint = 0x7fe8ff;
+        glow.alpha = 0.55;
+        glow.blendMode = 'add';
+        this.lightL.addChild(glow);
+        g = { root, body, label, glow };
+        this.navis.set(n.id, g);
+      }
+      const vis = !n.hidden && this.explored(n.x, n.y);
+      g.root.visible = vis;
+      g.glow.visible = vis && !n.dead;
+      if (!vis) continue;
+      g.body.texture = n.dead ? this.assets.naviDead : this.assets.navi[n.look % this.assets.navi.length];
+      const bob = n.moving && !n.dead ? Math.abs(Math.sin(this.time * 9 + n.id)) * 2.4 : 0;
+      g.root.position.set(n.x * TILE, n.y * TILE + 8);
+      g.body.y = -bob;
+      g.body.scale.x = art.NAVI_SCALE * n.facing;
+      g.root.scale.set(boost);
+      const known = !!st.clan?.contacted;
+      g.label.visible = known && ((this.cam.zoom > 0.9 && n.notable) || (this.selected?.kind === 'navi' && this.selected.id === n.id));
+      g.glow.position.set(n.x * TILE, n.y * TILE - 20);
+    }
+    for (const [id, g] of this.navis)
+      if (!seen.has(id)) {
+        g.root.destroy({ children: true });
+        g.glow.destroy();
+        this.navis.delete(id);
+      }
   }
 
   private syncAnimals(): void {
     const st = this.state;
     const seen = new Set<number>();
+    const boost = Math.max(1, 0.45 / this.cam.zoom);
     for (const a of st.animals) {
       seen.add(a.id);
-      let g = this.animals.get(a.id);
-      if (!g) {
-        const sprite = new Sprite(this.tex.thanator);
-        sprite.anchor.set(0.5);
-        this.pawnL.addChild(sprite);
-        g = { sprite, alive: this.tex.thanator, dead: this.tex.thanatorDead };
-        this.animals.set(a.id, g);
+      const tex = this.assets.animals[a.kind];
+      let sp = this.animals.get(a.id);
+      if (!sp) {
+        sp = new Sprite(tex.alive);
+        sp.anchor.set(0.5);
+        this.pawnL.addChild(sp);
+        this.animals.set(a.id, sp);
       }
-      const m = missionById(st, a.mission);
-      g.sprite.visible = !m || m.contact || !ACTIVE.includes(m.status);
+      const m = a.mission >= 0 ? missionById(st, a.mission) : undefined;
+      sp.visible = this.explored(a.x, a.y) && (!m || m.contact || !ACTIVE.includes(m.status));
+      if (!sp.visible) continue;
       const dead = a.state === 'dead';
-      g.sprite.texture = dead ? g.dead : g.alive;
-      g.sprite.position.set(a.x * TILE, a.y * TILE);
-      g.sprite.rotation = a.heading;
+      sp.texture = dead ? tex.dead : tex.alive;
+      sp.position.set(a.x * TILE, a.y * TILE);
+      sp.rotation = a.heading;
       const bob = a.moving && !dead ? Math.sin(this.time * 14 + a.id) * 0.03 : 0;
-      g.sprite.scale.set(0.72 * Math.max(1, 0.45 / this.cam.zoom) * (1 + bob));
-      g.sprite.alpha = dead ? 0.8 : 1;
+      sp.scale.set(tex.scale * boost * (1 + bob));
+      sp.alpha = dead ? 0.85 : 1;
     }
-    for (const [id, g] of this.animals)
+    for (const [id, sp] of this.animals)
       if (!seen.has(id)) {
-        g.sprite.destroy();
+        sp.destroy();
         this.animals.delete(id);
+      }
+  }
+
+  private spawnTrail(x: number, y: number): void {
+    const s = this.trailPool.pop() ?? new Sprite(this.soft);
+    s.anchor.set(0.5);
+    s.blendMode = 'add';
+    s.tint = 0x3cf0c8;
+    s.scale.set(0.16);
+    s.position.set(x + (Math.random() - 0.5) * 6, y);
+    s.alpha = 1;
+    s.visible = true;
+    this.lightL.addChild(s);
+    this.trails.push({ s, life: 6 });
+  }
+
+  private updateTrails(dt: number): void {
+    for (const t of this.trails) {
+      t.life -= dt;
+      t.s.alpha = Math.max(0, t.life / 6);
+    }
+    for (const t of this.trails.filter((t) => t.life <= 0)) {
+      t.s.visible = false;
+      this.lightL.removeChild(t.s);
+      this.trailPool.push(t.s);
+    }
+    this.trails = this.trails.filter((t) => t.life > 0);
+  }
+
+  private syncAircraft(dt: number): void {
+    const st = this.state;
+    const seen = new Set<number>();
+    for (const a of st.aircraft) {
+      seen.add(a.id);
+      let g = this.air.get(a.id);
+      const isSamson = a.kind === 'samson';
+      if (!g) {
+        const tex = isSamson ? this.assets.samson : this.assets.valkyrie;
+        const body = new Container();
+        const hull = new Sprite(tex.body);
+        hull.anchor.set(0.5);
+        body.addChild(hull);
+        const rotors: Sprite[] = [];
+        if (isSamson)
+          for (const oy of [-0.36, 0.36]) {
+            const r = new Sprite(this.assets.samson.rotor);
+            r.anchor.set(0.5);
+            r.position.set(0, oy * 400);
+            r.scale.set(1.15);
+            body.addChild(r);
+            rotors.push(r);
+          }
+        const shadow = new Sprite(tex.shadow);
+        shadow.anchor.set(0.5);
+        const beacon = new Sprite(this.soft);
+        beacon.anchor.set(0.5);
+        beacon.tint = 0xff3030;
+        beacon.blendMode = 'add';
+        beacon.scale.set(0.5);
+        this.airL.addChild(body);
+        this.airShadowL.addChild(shadow);
+        this.lightL.addChild(beacon);
+        g = { body, shadow, rotors, beacon, size: isSamson ? 3.6 : 6.5, texW: isSamson ? 480 : 640 };
+        this.air.set(a.id, g);
+      }
+      const scale = ((g.size * TILE) / g.texW) * (1 + a.alt * 0.35);
+      const lift = a.alt * 3 * TILE;
+      g.body.position.set(a.x * TILE, a.y * TILE - lift);
+      g.body.rotation = a.heading;
+      g.body.scale.set(scale);
+      g.shadow.position.set(a.x * TILE + lift * 0.6, a.y * TILE + lift * 0.2);
+      g.shadow.rotation = a.heading;
+      g.shadow.scale.set((g.size * TILE) / g.texW);
+      g.shadow.alpha = 0.7 - a.alt * 0.35;
+      const spin = a.phase === 'parked' ? 0 : a.phase === 'landed' && a.t > 15 ? 6 : 40;
+      for (const r of g.rotors) r.rotation += dt * spin;
+      g.beacon.position.copyFrom(g.body.position);
+      g.beacon.alpha = Math.sin(this.time * 5) > 0.3 ? 1 : 0.1;
+    }
+    for (const [id, g] of this.air)
+      if (!seen.has(id)) {
+        g.body.destroy({ children: true });
+        g.shadow.destroy();
+        g.beacon.destroy();
+        this.air.delete(id);
       }
   }
 
   private syncFx(dt: number): void {
     const g = this.fxG;
     g.clear();
-    for (const t of this.tracers) {
-      t.life -= dt;
-      if (t.life <= 0) continue;
-      g.moveTo(t.x1, t.y1).lineTo(t.x2, t.y2).stroke({ color: t.hit ? 0xffe08a : 0xffffff, width: 2, alpha: Math.min(1, t.life * 9) });
-      g.circle(t.x1, t.y1, 4).fill({ color: 0xffd060, alpha: Math.min(1, t.life * 9) });
+    for (const b of this.bolts) {
+      b.life -= dt;
+      if (b.life <= 0) continue;
+      if (b.arrow) {
+        // Arrow flies along the path over its lifetime.
+        const t = 1 - b.life / 0.45;
+        const x = b.x1 + (b.x2 - b.x1) * t;
+        const y = b.y1 + (b.y2 - b.y1) * t - Math.sin(t * Math.PI) * 16;
+        const ang = Math.atan2(b.y2 - b.y1, b.x2 - b.x1);
+        const ex = x - Math.cos(ang) * 12, ey = y - Math.sin(ang) * 12;
+        g.moveTo(ex, ey).lineTo(x, y).stroke({ color: 0x6a4424, width: 1.6 });
+        g.moveTo(ex, ey).lineTo(ex - Math.cos(ang - 0.5) * 4, ey - Math.sin(ang - 0.5) * 4).moveTo(ex, ey).lineTo(ex - Math.cos(ang + 0.5) * 4, ey - Math.sin(ang + 0.5) * 4).stroke({ color: 0xd04a3a, width: 1.4 });
+      } else {
+        const al = Math.min(1, b.life * 9);
+        g.moveTo(b.x1, b.y1).lineTo(b.x2, b.y2).stroke({ color: b.hit ? 0xffe08a : 0xffffff, width: 2, alpha: al });
+        g.circle(b.x1, b.y1, 4).fill({ color: 0xffd060, alpha: al });
+      }
     }
-    this.tracers = this.tracers.filter((t) => t.life > 0);
+    this.bolts = this.bolts.filter((b) => b.life > 0);
   }
 
   private missionLabel(m: Mission): string {
@@ -710,8 +918,7 @@ export class View {
     const k = 1 / this.cam.zoom;
     const g = this.markerG;
     g.clear();
-    // Radio coverage.
-    if (this.showRadio) {
+    if (this.showRadio)
       for (const b of st.buildings) {
         const d = BUILDINGS[b.def];
         if (!d.radio || !b.built) continue;
@@ -720,21 +927,18 @@ export class View {
           .fill({ color: 0x4fd8c0, alpha: on ? 0.05 : 0.02 })
           .stroke({ color: on ? 0x4fd8c0 : 0xff6b6b, width: 2 * k, alpha: 0.7 });
       }
-    }
-    // Points of interest.
+    const clan = st.clan;
+    if (this.showTerritory && clan && st.pois.find((p) => p.kind === 'village')?.discovered)
+      g.circle(clan.villageX * TILE, clan.villageY * TILE, clan.radius * TILE).fill({ color: 0x7fd0ff, alpha: 0.05 }).stroke({ color: 0x7fd0ff, width: 2 * k, alpha: 0.7 });
     for (const p of st.pois) {
       if (!p.discovered) continue;
       let c = this.poiMarks.get(p.id);
       if (!c) {
         c = new Container();
-        const icon = new Sprite(this.tex.pois[p.kind]);
+        const icon = new Sprite(this.poiTex[p.kind] ?? this.poiTex.grove);
         icon.anchor.set(0.5);
         icon.scale.set(0.5);
-        const label = new Text({
-          text: p.name,
-          style: { fontFamily: 'system-ui, -apple-system, sans-serif', fontSize: 11, fill: 0xe8eef0, fontWeight: '600', stroke: { color: 0x000000, width: 3 } },
-          resolution: 3,
-        });
+        const label = new Text({ text: p.name, style: { fontFamily: FONT, fontSize: 11, fill: 0xe8eef0, fontWeight: '600', stroke: { color: 0x000000, width: 3 } }, resolution: 3 });
         label.anchor.set(0.5, 0);
         label.position.set(0, 14);
         c.addChild(icon, label);
@@ -743,9 +947,8 @@ export class View {
       }
       c.position.set((p.x + 0.5) * TILE, (p.y + 0.5) * TILE);
       c.scale.set(Math.max(0.8, Math.min(2.6, k * 0.9)));
-      c.alpha = p.yield > 0 ? 1 : 0.45;
+      c.alpha = p.yield > 0 || p.kind === 'village' ? 1 : 0.45;
     }
-    // Missions: route, site and landing zone.
     const seenM = new Set<number>();
     for (const m of st.missions) {
       const live = ACTIVE.includes(m.status) || m.status === 'proposed';
@@ -777,11 +980,7 @@ export class View {
       g.circle(sx, sy, 6 * TILE * pulse).stroke({ color: col, width: 2.5 * k, alpha: 0.8 });
       let label = this.missionLabels.get(m.id);
       if (!label) {
-        label = new Text({
-          text: '',
-          style: { fontFamily: 'system-ui, -apple-system, sans-serif', fontSize: 12, fill: 0xffffff, fontWeight: '700', stroke: { color: 0x000000, width: 4 } },
-          resolution: 3,
-        });
+        label = new Text({ text: '', style: { fontFamily: FONT, fontSize: 12, fill: 0xffffff, fontWeight: '700', stroke: { color: 0x000000, width: 4 } }, resolution: 3 });
         label.anchor.set(0.5, 1);
         this.markerL.addChild(label);
         this.missionLabels.set(m.id, label);
@@ -790,15 +989,10 @@ export class View {
       if (label.text !== text) label.text = text;
       label.position.set(sx, sy - 6 * TILE * pulse - 4 * k);
       label.scale.set(Math.max(0.8, Math.min(3, k)));
-      // Last known position when silent.
       let lk = this.lastKnown.get(m.id);
       if (!m.contact && ['onsite', 'extract', 'outbound'].includes(m.status)) {
         if (!lk) {
-          lk = new Text({
-            text: '?',
-            style: { fontFamily: 'system-ui, -apple-system, sans-serif', fontSize: 22, fill: 0xff8a5a, fontWeight: '800', stroke: { color: 0x000000, width: 4 } },
-            resolution: 3,
-          });
+          lk = new Text({ text: '?', style: { fontFamily: FONT, fontSize: 22, fill: 0xff8a5a, fontWeight: '800', stroke: { color: 0x000000, width: 4 } }, resolution: 3 });
           lk.anchor.set(0.5);
           this.markerL.addChild(lk);
           this.lastKnown.set(m.id, lk);
@@ -817,94 +1011,6 @@ export class View {
       }
   }
 
-  private spawnTrail(x: number, y: number): void {
-    const s = this.trailPool.pop() ?? new Sprite(this.tex.soft);
-    s.anchor.set(0.5);
-    s.blendMode = 'add';
-    s.tint = 0x3cf0c8;
-    s.scale.set(0.16);
-    s.position.set(x + (Math.random() - 0.5) * 6, y);
-    s.alpha = 1;
-    s.visible = true;
-    this.lightL.addChild(s);
-    this.trails.push({ s, life: 6 });
-  }
-
-  private updateTrails(dt: number): void {
-    for (const t of this.trails) {
-      t.life -= dt;
-      t.s.alpha = Math.max(0, t.life / 6);
-    }
-    const dead = this.trails.filter((t) => t.life <= 0);
-    for (const t of dead) {
-      t.s.visible = false;
-      this.lightL.removeChild(t.s);
-      this.trailPool.push(t.s);
-    }
-    this.trails = this.trails.filter((t) => t.life > 0);
-  }
-
-  private syncAircraft(dt: number): void {
-    const st = this.state;
-    const seen = new Set<number>();
-    const sh = this.tex.shuttle!;
-    for (const a of st.aircraft) {
-      seen.add(a.id);
-      let g = this.air.get(a.id);
-      const isSamson = a.kind === 'samson';
-      if (!g) {
-        const body = new Container();
-        const hull = new Sprite(isSamson ? sh.body : this.tex.valkyrie!.body);
-        hull.anchor.set(0.5);
-        body.addChild(hull);
-        const rotors: Sprite[] = [];
-        if (isSamson)
-          for (const oy of [-0.36, 0.36]) {
-            const r = new Sprite(sh.rotor);
-            r.anchor.set(0.5);
-            r.position.set(0, oy * 200);
-            r.scale.set(1.25);
-            body.addChild(r);
-            rotors.push(r);
-          }
-        const shadow = new Sprite(isSamson ? sh.shadow : this.tex.valkyrie!.shadow);
-        shadow.anchor.set(0.5);
-        const beacon = new Sprite(this.tex.soft);
-        beacon.anchor.set(0.5);
-        beacon.tint = 0xff3030;
-        beacon.blendMode = 'add';
-        beacon.scale.set(0.5);
-        this.airL.addChild(body);
-        this.airShadowL.addChild(shadow);
-        this.lightL.addChild(beacon);
-        g = { body, shadow, rotors, beacon };
-        this.air.set(a.id, g);
-      }
-      const size = isSamson ? 3.6 : 6.5;
-      const texW = isSamson ? 240 : 320;
-      const scale = ((size * TILE) / texW) * (1 + a.alt * 0.35);
-      const lift = a.alt * 3 * TILE;
-      g.body.position.set(a.x * TILE, a.y * TILE - lift);
-      g.body.rotation = a.heading;
-      g.body.scale.set(scale);
-      g.shadow.position.set(a.x * TILE + lift * 0.6, a.y * TILE + lift * 0.2);
-      g.shadow.rotation = a.heading;
-      g.shadow.scale.set((size * TILE) / texW);
-      g.shadow.alpha = 0.6 - a.alt * 0.3;
-      const spin = a.phase === 'parked' ? 0 : a.phase === 'landed' && a.t > 15 ? 6 : 40;
-      for (const r of g.rotors) r.rotation += dt * spin;
-      g.beacon.position.copyFrom(g.body.position);
-      g.beacon.alpha = Math.sin(this.time * 5) > 0.3 ? 1 : 0.1;
-    }
-    for (const [id, g] of this.air)
-      if (!seen.has(id)) {
-        g.body.destroy({ children: true });
-        g.shadow.destroy();
-        g.beacon.destroy();
-        this.air.delete(id);
-      }
-  }
-
   private updateBubbles(dt: number): void {
     for (const [key, b] of this.bubbles) {
       b.life -= dt;
@@ -916,7 +1022,7 @@ export class View {
       }
       const k = Math.max(0.55, Math.min(1.6, 1 / this.cam.zoom));
       b.root.scale.set(k);
-      b.root.position.set(p.x, p.y - p.h * Math.max(1, 0.5 / this.cam.zoom) - (4.5 - b.life) * 2);
+      b.root.position.set(p.x, p.y - p.h * this.zoomBoost() - (4.5 - b.life) * 2);
       b.root.alpha = Math.min(1, b.life / 0.6);
     }
   }
@@ -927,16 +1033,7 @@ export class View {
       this.selRing.visible = false;
       return;
     }
-    if (sel.kind === 'colonist') {
-      const c = colonistById(this.state, sel.id);
-      if (!c || c.hidden) {
-        this.selRing.visible = false;
-        return;
-      }
-      this.selRing.visible = true;
-      this.selRing.position.set(c.x * TILE, c.y * TILE - 2);
-      this.selRing.scale.set(0.55 * Math.max(1, 0.5 / this.cam.zoom));
-    } else if (sel.kind === 'building') {
+    if (sel.kind === 'building') {
       const b = buildingById(this.state, sel.id);
       if (!b) {
         this.selRing.visible = false;
@@ -946,10 +1043,23 @@ export class View {
       this.selRing.visible = true;
       this.selRing.position.set((b.x + def.w / 2) * TILE, (b.y + def.h / 2) * TILE);
       this.selRing.scale.set((Math.max(def.w, def.h) * TILE + 12) / 80);
-    } else {
+      return;
+    }
+    if (sel.kind === 'tile') {
       this.selRing.visible = true;
       this.selRing.position.set((sel.x + 0.5) * TILE, (sel.y + 0.5) * TILE);
       this.selRing.scale.set(0.45);
+      return;
     }
+    const p = this.targetPos(sel);
+    if (!p) {
+      this.selRing.visible = false;
+      return;
+    }
+    this.selRing.visible = true;
+    this.selRing.position.set(p.x, p.y - (sel.kind === 'navi' ? 18 : 4) * this.zoomBoost());
+    this.selRing.scale.set((sel.kind === 'navi' ? 0.75 : sel.kind === 'animal' ? 0.9 : 0.55) * this.zoomBoost());
   }
 }
+
+export type { Colonist };

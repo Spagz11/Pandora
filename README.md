@@ -32,6 +32,20 @@ You're the overseer. You don't steer individual colonists; you plan, set jobs, a
 - **Thanators** stalk field teams. Your people shoot back based on skill and orders; injuries and deaths are permanent.
 - Samples are sold to the Company on the next supply shuttle (3 steel each). Salvage brings back steel.
 
+## The living world (Phase 3)
+
+- **A Na'vi clan** lives in a village under a great tree somewhere in the jungle. Its people hunt, gather and return home at night, with named leaders you meet once you've made contact.
+- **They remember what you do.** Clearing jungle, flying over their land, trespassing, taking sacred plants and killing animals in their forest anger them. Gifts (Contact missions), fair trade and treating their wounded win them over, and grudges fade with time. The **Na'vi** tab shows their attitude and memories.
+- **Escalation ladder:** Unaware, Wary (watchers at the treeline), Warnings (arrows near field teams), Raids (night attacks that wreck buildings), War. Or the other way: Tolerant, Friendly (trade caravans), Allied.
+- **Wildlife:** hammerhead herds charge anyone who gets too close; viperwolf packs hunt at night but avoid light; thanators roam the deep jungle.
+- **Defence and medicine:** sentry turrets, Security colonists who defend the outpost, a **med bay** where a medic heals wounds (faster with medicine), and colonists who shelter during raids.
+- Colonists form views of the Na'vi (sympathizer, neutral or hardliner) from what they live through.
+- Choose a **storyteller** for a new colony: The Frontier (gentle), The Planet (balanced) or The Reckoning (harsh).
+
+## Art
+
+All art is generated in code when the game starts. Each sprite is painted with colour and a height map, then lit like a small 3D model: sunlight, ambient occlusion, specular shine, an ink outline and a soft drop shadow. The ground is a WebGL shader that blends seven tileable terrain textures with organic, height-aware edges and animated water. Open `dev/preview.html` in the dev server to see every asset at full size.
+
 ## Development
 
 ```bash

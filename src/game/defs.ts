@@ -1,4 +1,4 @@
-export type ResKey = 'steel' | 'timber' | 'food' | 'filters' | 'samples';
+export type ResKey = 'steel' | 'timber' | 'food' | 'filters' | 'samples' | 'medicine';
 
 export interface BuildingDef {
   id: string;
@@ -28,6 +28,10 @@ export interface BuildingDef {
   storage?: boolean;
   /** Radio relay range in tiles. */
   radio?: number;
+  /** Patient beds in a med bay. */
+  patientBeds?: number;
+  /** Turret range in tiles. */
+  range?: number;
   buildable: boolean;
   category: 'Life support' | 'Power' | 'Production' | 'Structure';
   desc: string;
@@ -84,6 +88,16 @@ export const BUILDINGS: Record<string, BuildingDef> = {
     blocks: true, buildable: true, category: 'Structure',
     desc: 'Extends radio contact with field teams by 35 tiles around it. Needs power.',
   },
+  medbay: {
+    id: 'medbay', name: 'Med bay', w: 3, h: 3, cost: { steel: 35, timber: 10 }, work: 220, power: -2, sealed: true,
+    slots: 1, patientBeds: 2, light: 2, buildable: true, category: 'Life support',
+    desc: 'Two patient beds. A medic treats the injured much faster, using medicine when there is some.',
+  },
+  turret: {
+    id: 'turret', name: 'Sentry turret', w: 1, h: 1, cost: { steel: 30 }, work: 120, power: -1, range: 9, blocks: true,
+    buildable: true, category: 'Structure',
+    desc: 'Automatically fires at predators and raiders within 9 tiles. Needs power.',
+  },
   storage: {
     id: 'storage', name: 'Supply depot', w: 2, h: 2, cost: { timber: 20 }, work: 60, power: 0, storage: true,
     buildable: true, category: 'Structure',
@@ -102,11 +116,11 @@ export const BUILDINGS: Record<string, BuildingDef> = {
 };
 
 export const BUILD_ORDER = [
-  'habitat', 'scrubber', 'hydroponics', 'workshop', 'generator', 'solar', 'battery', 'storage', 'relay', 'floodlight', 'fence',
+  'habitat', 'scrubber', 'hydroponics', 'workshop', 'medbay', 'generator', 'solar', 'battery', 'storage', 'relay', 'turret', 'floodlight', 'fence',
 ];
 
-export type Skill = 'construction' | 'botany' | 'crafting' | 'forestry' | 'shooting' | 'medicine' | 'science';
-export const SKILLS: Skill[] = ['construction', 'botany', 'crafting', 'forestry', 'shooting', 'medicine', 'science'];
+export type Skill = 'construction' | 'botany' | 'crafting' | 'forestry' | 'shooting' | 'medicine' | 'science' | 'social';
+export const SKILLS: Skill[] = ['construction', 'botany', 'crafting', 'forestry', 'shooting', 'medicine', 'science', 'social'];
 
 export interface Dept {
   id: string;
@@ -127,7 +141,7 @@ export const DEPTS: Record<string, Dept> = {
     id: 'sci', name: 'Science', color: 0x3e8fd0,
     roles: [
       { name: 'Botanist', skills: { botany: 9, science: 7 } },
-      { name: 'Xenobiologist', skills: { science: 9, botany: 5 } },
+      { name: 'Xenobiologist', skills: { science: 9, botany: 5, social: 7 } },
     ],
   },
   sec: {
@@ -136,7 +150,7 @@ export const DEPTS: Record<string, Dept> = {
   },
   med: {
     id: 'med', name: 'Medical', color: 0xe8e8e8,
-    roles: [{ name: 'Medic', skills: { medicine: 9, botany: 4 } }],
+    roles: [{ name: 'Medic', skills: { medicine: 9, botany: 4, social: 5 } }],
   },
 };
 

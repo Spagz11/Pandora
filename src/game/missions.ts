@@ -3,10 +3,13 @@ import { FLAVOR } from './flavor';
 import { findPath } from './path';
 import type { Rng } from './rng';
 import {
-  addLog, addMemory, alive, approachTiles, die, moveAgent, neighbourTiles, startTask, workSpeed, type SimEvents,
+  addLog, addMemory, alive, approachTiles, moveAgent, startTask, workSpeed, type SimEvents,
 } from './sim';
+import { colonistCombat, hurtColonist } from './combat';
+import { clanEvent, inTerritory } from './navi';
+import { spawnHunter } from './wildlife';
 import {
-  buildingById, colonistById, compass, hourOf, sunlight,
+  colonistById, compass, hourOf, sunlight,
   type Aircraft, type Animal, type Colonist, type GameState, type Mission, type MissionType, type Roe, type Tone,
 } from './state';
 import { idx, inBounds, reveal, T, V } from './world';
@@ -17,12 +20,14 @@ export const MISSION_NAMES: Record<MissionType, string> = {
   samples: 'Sample run',
   scout: 'Scouting',
   salvage: 'Salvage',
+  contact: 'Contact',
 };
 
 const TEAM_NAMES: Record<MissionType, string> = {
   samples: 'Sample team',
   scout: 'Scout team',
   salvage: 'Salvage team',
+  contact: 'Contact team',
 };
 
 export const ACTIVE: Mission['status'][] = ['boarding', 'outbound', 'onsite', 'extract', 'returning'];
@@ -54,11 +59,12 @@ export function dangerLabel(d: number): string {
 export function rewardText(m: Mission): string {
   if (m.type === 'samples') return `About ${m.goal} research samples`;
   if (m.type === 'salvage') return `About ${m.goal * 11} steel from the wreck`;
+  if (m.type === 'contact') return 'Better relations with the clan (gifts: 20 food, 10 steel)';
   return `Map ${m.goal} areas of unexplored jungle`;
 }
 
 export function missionSkill(type: MissionType): Skill {
-  return type === 'samples' ? 'science' : type === 'salvage' ? 'construction' : 'shooting';
+  return type === 'samples' ? 'science' : type === 'salvage' ? 'construction' : type === 'contact' ? 'social' : 'shooting';
 }
 
 export function baseDistance(state: GameState, x: number, y: number): number {
@@ -164,6 +170,10 @@ export function proposeMission(state: GameState, ev: SimEvents, rng: Rng): Missi
   choices.push({ type: 'samples', w: 1.2 });
   const scoutsDone = state.missions.filter((m) => m.type === 'scout' && m.status === 'done').length;
   if (hidden.length) choices.push({ type: 'scout', w: scoutsDone === 0 ? 1.6 : scoutsDone < 3 ? 0.8 : 0.45 });
+  const clan = state.clan;
+  const village = state.pois.find((p) => p.kind === 'village');
+  if (clan && clan.aware && !clan.raidActive && clan.attitude > -70 && clan.attitude < 70 && (village?.discovered || clan.contacted))
+    choices.push({ type: 'contact', w: clan.contacted ? 0.5 : 1.4 });
   let roll = rng.next() * choices.reduce((s, c) => s + c.w, 0);
   let type: MissionType = 'samples';
   for (const c of choices) {
@@ -192,6 +202,13 @@ export function proposeMission(state: GameState, ev: SimEvents, rng: Rng): Missi
       m = newMission(state, 'samples', 'sci', spot.x, spot.y, `Jungle, ${where(spot.x, spot.y)}`, -1);
       m.goal = 4;
     }
+  } else if (type === 'contact') {
+    const c = state.clan!;
+    const a = Math.atan2(cy - c.villageY, cx - c.villageX);
+    const x = Math.round(c.villageX + Math.cos(a) * 6);
+    const y = Math.round(c.villageY + Math.sin(a) * 6);
+    m = newMission(state, 'contact', 'sci', x, y, `${c.name} village`, -1);
+    m.goal = 3;
   } else {
     // Head toward something undiscovered without knowing exactly where it is.
     const p = rng.pick(hidden);
@@ -204,6 +221,7 @@ export function proposeMission(state: GameState, ev: SimEvents, rng: Rng): Missi
   const dist = Math.hypot(m.siteX - cx, m.siteY - cy);
   const poi = state.pois.find((p) => p.id === m.poi);
   m.danger = Math.max(1, Math.min(3, 1 + (dist > 45 ? 1 : 0) + (poi?.kind === 'cave' ? 1 : 0) + (rng.chance(0.25) ? 1 : 0)));
+  if (state.clan && inTerritory(state, m.siteX, m.siteY) && state.clan.attitude < -12) m.danger = Math.min(3, m.danger + 1);
   m.team = pickTeam(state, type, type === 'samples' ? 3 : type === 'salvage' ? 4 : 3);
   if (m.team.length < 2) return null;
   m.leader = m.team[0];
@@ -221,6 +239,10 @@ export function proposeMission(state: GameState, ev: SimEvents, rng: Rng): Missi
     salvage: [
       `Operations wants the steel and parts from the ${m.siteName} before the jungle swallows it.`,
       `${lead.name.split(' ')[0]} reckons the ${m.siteName} still has usable alloy plating.`,
+    ],
+    contact: [
+      `${lead.name.split(' ')[0]} wants to bring gifts to the ${state.clan?.name} clan and try to talk.`,
+      `Science believes peaceful contact with the ${state.clan?.name} is possible. ${lead.name.split(' ')[0]} volunteers to lead.`,
     ],
     scout: [
       `Security wants eyes on the jungle to the ${compass(m.siteX - cx, m.siteY - cy).toLowerCase()} before we expand further.`,
@@ -291,6 +313,7 @@ export function canApprove(state: GameState, m: Mission, o: MissionOrders): stri
   if (o.team.some((id) => !avail.has(id))) return 'Someone on the team is unavailable.';
   if (o.useAircraft && samson(state)?.phase !== 'parked') return 'The Samson isn’t on its pad.';
   if (!o.useAircraft && !reachableOnFoot(state, m)) return 'There’s no way through on foot. Take the Samson.';
+  if (m.type === 'contact' && (state.res.food < 20 || state.res.steel < 10)) return 'Gifts need 20 food and 10 steel.';
   return null;
 }
 
@@ -324,6 +347,10 @@ export function approveMission(state: GameState, m: Mission, o: MissionOrders, e
   m.useAircraft = o.useAircraft;
   m.roe = o.roe;
   const n = m.team.length;
+  if (m.type === 'contact') {
+    state.res.food -= 20;
+    state.res.steel -= 10;
+  }
   m.spareFilters = Math.min(Math.floor(state.res.filters), n * 2);
   state.res.filters -= m.spareFilters;
   m.rations = Math.min(Math.floor(state.res.food), n * 2);
@@ -458,6 +485,21 @@ function finishMission(state: GameState, m: Mission, ev: SimEvents): void {
   }
   if (m.type === 'scout' && m.progress > 0) gained.push(`${m.progress} area${m.progress > 1 ? 's' : ''} mapped`);
   const success = m.progress >= m.goal;
+  if (m.type === 'contact' && state.clan) {
+    const clan = state.clan;
+    if (success) {
+      const social = survivors.reduce((s2, c) => s2 + c.skills.social, 0) / Math.max(1, survivors.length);
+      clan.contacted = true;
+      clanEvent(state, ev, `gifts${m.id}`, 'Strangers came with gifts and spoke with respect', 8 + social * 0.8, true);
+      gained.push(`the ${clan.name} accepted our gifts`);
+      for (const c of survivors) c.stance = Math.min(100, c.stance + 8);
+    } else if (m.progress > 0) {
+      clanEvent(state, ev, `gifts${m.id}`, 'Strangers came with gifts but left in haste', 3, true);
+    }
+  }
+  const poiTaken = state.pois.find((p) => p.id === m.poi);
+  if (m.type === 'samples' && poiTaken?.kind === 'grove' && inTerritory(state, poiTaken.x, poiTaken.y) && m.found > 0)
+    clanEvent(state, ev, `sacred${m.id}`, `Sacred plants were taken from ${poiTaken.name}`, -5, true);
   m.status = survivors.length === 0 ? 'failed' : success ? 'done' : 'aborted';
   m.ended = state.time;
   const losses: string[] = [];
@@ -486,7 +528,6 @@ function finishMission(state: GameState, m: Mission, ev: SimEvents): void {
 export function updateMissions(state: GameState, dt: number, ev: SimEvents, rng: Rng): void {
   maybePropose(state, ev, rng);
   for (const s of state.aircraft) if (s.kind === 'samson') updateSamson(state, s, dt, ev);
-  updateAnimals(state, dt, ev, rng);
 
   for (const m of state.missions) {
     if (m.status === 'proposed') {
@@ -557,7 +598,22 @@ function arriveOnSite(state: GameState, m: Mission, ev: SimEvents): void {
     samples: 'On site. Starting sample collection.',
     salvage: 'At the wreck. Cutting torches out.',
     scout: 'In position. Moving out to map the area.',
+    contact: 'We’re at the edge of their village. Hands where they can see them.',
   };
+  const clan = state.clan;
+  if (clan && inTerritory(state, m.siteX, m.siteY)) {
+    if (m.type !== 'contact') clanEvent(state, ev, `trespass${m.id}`, 'Strangers walked their hunting grounds', clan.attitude >= 30 ? -0.5 : -3);
+    if (clan.attitude < -35 || (m.type === 'contact' && clan.attitude < -20)) {
+      // Ambush.
+      const people = living(state, m);
+      const victim = people[Math.floor(state.time) % Math.max(1, people.length)];
+      m.threat = Math.min(100, m.threat + 45);
+      if (victim) hurtColonist(state, victim, 14, 'killed in an ambush', ev, true);
+      say(state, ev, m, msg[m.type], 'info');
+      say(state, ev, m, 'Arrows! They don’t want us here!', 'bad');
+      return;
+    }
+  }
   say(state, ev, m, msg[m.type], 'info');
 }
 
@@ -647,11 +703,15 @@ function updateThreat(state: GameState, m: Mission, people: Colonist[], dt: numb
     const r = rng.next();
     const predatorChance = 0.075 * m.danger * (1 + night);
     if (m.predators < 2 && !state.animals.some((a) => a.mission === m.id && a.state !== 'dead' && a.state !== 'flee') && r < predatorChance) {
-      if (spawnThanator(state, m, people, rng)) {
+      const ref = people.find((c) => c.id === m.leader) ?? people[0];
+      if (ref && spawnHunter(state, m.id, ref, rng)) {
         m.predators++;
         m.threat = Math.min(100, m.threat + 22);
         say(state, ev, m, 'Thanator located!', 'bad');
       }
+    } else if (state.clan && state.clan.attitude < -12 && m.type !== 'contact' && inTerritory(state, m.siteX, m.siteY) && r < predatorChance + 0.2) {
+      m.threat = Math.min(100, m.threat + 16);
+      say(state, ev, m, 'An arrow just thudded into the tree beside me. That’s a warning.', 'warn');
     } else if (r < predatorChance + 0.3) {
       const u = rng.pick(UNEASE);
       m.threat = Math.min(100, m.threat + u.threat);
@@ -760,18 +820,28 @@ function updateSamson(state: GameState, s: Aircraft, dt: number, ev: SimEvents):
   }
 }
 
+/** Walkable tiles around the LZ that are actually connected to it (no walled-off pockets). */
 function lzSpots(state: GameState, m: Mission): number[] {
   const wd = state.world;
+  const start = idx(wd.w, m.lzX, m.lzY);
   const out: number[] = [];
-  for (let dy = -2; dy <= 2; dy++)
-    for (let dx = -2; dx <= 2; dx++) {
-      const x = m.lzX + dx;
-      const y = m.lzY + dy;
-      if (!inBounds(wd, x, y)) continue;
-      const i = idx(wd.w, x, y);
-      if (wd.cost[i] > 0) out.push(i);
+  const seen = new Set<number>([start]);
+  const queue = [start];
+  while (queue.length && out.length < 16) {
+    const i = queue.shift()!;
+    const x = i % wd.w, y = Math.floor(i / wd.w);
+    if (wd.cost[i] > 0) out.push(i);
+    else if (i !== start) continue;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = x + dx, ny = y + dy;
+      if (!inBounds(wd, nx, ny) || Math.abs(nx - m.lzX) > 2 || Math.abs(ny - m.lzY) > 2) continue;
+      const j = idx(wd.w, nx, ny);
+      if (seen.has(j) || wd.cost[j] <= 0) continue;
+      seen.add(j);
+      queue.push(j);
     }
-  return out.length ? out : [idx(wd.w, m.lzX, m.lzY)];
+  }
+  return out.length ? out : [start];
 }
 
 function tryLoadAtLz(state: GameState, s: Aircraft, ev: SimEvents): void {
@@ -831,7 +901,7 @@ export function missionColonist(state: GameState, c: Colonist, dt: number, ev: S
     c.food = Math.min(100, c.food + 50);
   }
 
-  if (combat(state, m, c, dt, ev, rng)) return true;
+  if (colonistCombat(state, c, dt, ev, rng, m.roe, m.id)) return true;
 
   const wd = state.world;
   if (!c.task) {
@@ -865,8 +935,17 @@ export function missionColonist(state: GameState, c: Colonist, dt: number, ev: S
         say(state, ev, m, 'We can’t get through this terrain. Turning back.', 'warn');
         beginExtract(state, m, ev, 'late');
       } else if (state.flags[key] > 8 * Math.max(1, m.team.length) && m.status === 'extract' && m.useAircraft) {
-        // Can't reach the LZ: the pilot finds somewhere closer.
+        // Can't reach the LZ: the pilot finds somewhere closer, and after two tries winches them aboard.
         state.flags[key] = 0;
+        const tries = (state.flags[`relz${m.id}`] = (state.flags[`relz${m.id}`] ?? 0) + 1);
+        const sa0 = samson(state);
+        if (tries >= 3 && sa0 && sa0.phase === 'landed') {
+          c.hidden = true;
+          c.task = null;
+          c.path = [];
+          say(state, ev, m, `Winching ${c.name.split(' ')[0]} aboard. Hold on!`, 'warn');
+          return true;
+        }
         const lz = findLz(state, Math.floor(c.x), Math.floor(c.y));
         m.lzX = lz.x;
         m.lzY = lz.y;
@@ -953,6 +1032,19 @@ export function missionColonist(state: GameState, c: Colonist, dt: number, ev: S
       c.task = null;
       break;
     }
+    case 'Talking with the clan': {
+      if (t.timer >= 45 / workSpeed(c, 'social')) {
+        m.progress++;
+        say(state, ev, m, rng.pick([
+          'They’re listening. The elders are curious about the gifts.',
+          'Trading words. I think I just learned the word for “forest”.',
+          'Their spiritual leader is asking why we cut the trees.',
+          'A child came right up to me. Didn’t expect that.',
+        ]), 'good', c.id, m.progress === 1);
+        c.task = null;
+      }
+      break;
+    }
     case 'Standing guard':
     case 'Following the leader':
       if (t.timer >= 8 || (lead && Math.hypot(lead.x - c.x, lead.y - c.y) > 6)) c.task = null;
@@ -999,6 +1091,10 @@ function fieldTask(state: GameState, m: Mission, c: Colonist, rng: Rng): void {
     goNear(state, c, lead.x, lead.y, 3, 'Standing guard', rng);
     return;
   }
+  if (m.type === 'contact') {
+    goNear(state, c, m.siteX, m.siteY, 3, 'Talking with the clan', rng);
+    return;
+  }
   const label = m.type === 'samples' ? 'Collecting samples' : 'Salvaging wreckage';
   for (let k = 0; k < 4; k++) {
     const x = m.siteX + rng.range(-6, 6);
@@ -1007,160 +1103,34 @@ function fieldTask(state: GameState, m: Mission, c: Colonist, rng: Rng): void {
   }
 }
 
-/* -------------------------------------------------------- predators */
+/* --------------------------------------------------- animal news hooks */
 
-function spawnThanator(state: GameState, m: Mission, people: Colonist[], rng: Rng): boolean {
-  const wd = state.world;
-  const ref = people.find((c) => c.id === m.leader) ?? people[0];
-  if (!ref) return false;
-  for (let k = 0; k < 40; k++) {
-    const a = rng.next() * Math.PI * 2;
-    const d = rng.range(13, 18);
-    const x = Math.floor(ref.x + Math.cos(a) * d);
-    const y = Math.floor(ref.y + Math.sin(a) * d);
-    if (!inBounds(wd, x, y) || wd.cost[idx(wd.w, x, y)] <= 0) continue;
-    const an: Animal = {
-      id: state.nextId++, kind: 'thanator', x: x + 0.5, y: y + 0.5, hp: 140, state: 'stalk', target: ref.id, path: [],
-      facing: 1, heading: 0, moving: false, timer: 0, repath: 0, mission: m.id, fleeX: x, fleeY: y,
-    };
-    state.animals.push(an);
-    return true;
-  }
-  return false;
-}
-
-function updateAnimals(state: GameState, dt: number, ev: SimEvents, rng: Rng): void {
-  const wd = state.world;
-  for (const a of state.animals) {
-    if (a.state === 'dead') continue;
-    const m = missionById(state, a.mission);
-    const prey = m ? living(state, m).filter((c) => !c.hidden) : [];
-    if (!prey.length && a.state !== 'flee') startFlee(a, a.x, a.y, rng);
-    if (a.hp <= 0) {
-      a.state = 'dead';
-      a.moving = false;
-      if (m) say(state, ev, m, 'The thanator’s down. Nobody go near it.', 'good');
-      continue;
-    }
-    if (a.hp < 55 && a.state !== 'flee') {
-      const near = prey[0];
-      startFlee(a, near?.x ?? a.x, near?.y ?? a.y, rng);
-      if (m) say(state, ev, m, 'It’s running! Let it go!', 'good');
-    }
-    let target = prey.find((c) => c.id === a.target);
-    if (!target && prey.length) {
-      target = prey.reduce((b, c) => (Math.hypot(c.x - a.x, c.y - a.y) < Math.hypot(b.x - a.x, b.y - a.y) ? c : b));
-      a.target = target.id;
-    }
-    a.repath -= dt;
-    if (a.state === 'flee') {
-      if (a.repath <= 0 || !a.path.length) {
-        a.repath = 3;
-        const goal = new Set([idx(wd.w, Math.round(a.fleeX), Math.round(a.fleeY))]);
-        a.path = findPath(wd, idx(wd.w, Math.floor(a.x), Math.floor(a.y)), goal, 6000) ?? [];
+/** Field reports when an animal involved with a mission does something. */
+export function missionAnimalNews(state: GameState, ev: SimEvents, a: Animal, what: 'charge' | 'attack' | 'kill' | 'flee' | 'death', c: Colonist | null): void {
+  const m = missionById(state, a.mission >= 0 ? a.mission : (c?.mission ?? -1));
+  if (!m || !ACTIVE.includes(m.status)) return;
+  const name = a.kind === 'thanator' ? 'thanator' : a.kind === 'viperwolf' ? 'viperwolves' : 'hammerhead';
+  switch (what) {
+    case 'charge':
+      say(state, ev, m, a.kind === 'viperwolf' ? 'Viperwolves! They’re circling us!' : `The ${name}’s charging!`, 'bad', c?.id ?? -1, a.kind !== 'thanator');
+      break;
+    case 'attack':
+      m.threat = Math.min(100, m.threat + 12);
+      if (c && !c.memories.some((x) => x.id === `mauled-${m.id}`)) {
+        m.injuries++;
+        addMemory(c, `mauled-${m.id}`, `Mauled by a ${a.kind}`, -12, state.time + 3 * 1440);
       }
-      const r = moveAgent(state, a, dt, 1.8);
-      if (r !== 'moving' || Math.hypot(a.x - a.fleeX, a.y - a.fleeY) < 2) a.state = 'dead', (a.hp = -999);
-      continue;
-    }
-    if (!target) continue;
-    const dist = Math.hypot(target.x - a.x, target.y - a.y);
-    if (a.state === 'stalk' && dist < 7) {
-      a.state = 'charge';
-      a.repath = 0;
-      if (m) say(state, ev, m, 'It’s charging!', 'bad', target.id, false);
-    }
-    if (a.state === 'attack') {
-      a.moving = false;
-      a.heading = Math.atan2(target.y - a.y, target.x - a.x);
-      a.facing = target.x >= a.x ? 1 : -1;
-      if (dist > 1.8) {
-        a.state = 'charge';
-        a.repath = 0;
-        continue;
-      }
-      a.timer += dt;
-      if (a.timer >= 1.3) {
-        a.timer = 0;
-        const dmg = rng.range(16, 28);
-        target.health -= dmg;
-        if (m) {
-          m.threat = Math.min(100, m.threat + 12);
-          if (!target.memories.some((x) => x.id === `mauled-${m.id}`)) {
-            m.injuries++;
-            addMemory(target, `mauled-${m.id}`, 'Mauled by a thanator', -12, state.time + 3 * 1440);
-          }
-          say(state, ev, m, `${target.name.split(' ')[0]}’s been hit!`, 'bad', target.id);
-        }
-        if (target.health <= 0) {
-          die(state, target, 'killed by a thanator', ev);
-          if (m) {
-            m.deaths++;
-            m.threat = Math.min(100, m.threat + 35);
-          }
-          startFlee(a, target.x, target.y, rng);
-        }
-      }
-      continue;
-    }
-    // Stalk or charge: close in.
-    if (a.repath <= 0 || !a.path.length) {
-      a.repath = a.state === 'charge' ? 0.6 : 3;
-      a.path = findPath(wd, idx(wd.w, Math.floor(a.x), Math.floor(a.y)), neighbourTiles(state, idx(wd.w, Math.floor(target.x), Math.floor(target.y))), 6000) ?? [];
-    }
-    moveAgent(state, a, dt, a.state === 'charge' ? 2.2 : 0.7);
-    if (a.state === 'charge' && dist < 1.4) {
-      a.state = 'attack';
-      a.timer = 0.6;
-      a.path = [];
-    }
+      if (c) say(state, ev, m, `${c.name.split(' ')[0]}’s been hit!`, 'bad', c.id);
+      break;
+    case 'kill':
+      m.deaths++;
+      m.threat = Math.min(100, m.threat + 35);
+      break;
+    case 'flee':
+      say(state, ev, m, 'It’s running! Let it go!', 'good');
+      break;
+    case 'death':
+      say(state, ev, m, `The ${a.kind === 'viperwolf' ? 'viperwolf' : a.kind}’s down.`, 'good');
+      break;
   }
-  state.animals = state.animals.filter((a) => !(a.state === 'dead' && a.hp < -900));
-  // Corpses rot away a day after the mission ends.
-  state.animals = state.animals.filter((a) => {
-    if (a.state !== 'dead') return true;
-    const m = missionById(state, a.mission);
-    return !m || ACTIVE.includes(m.status) || state.time - m.ended < 1440;
-  });
 }
-
-function startFlee(a: Animal, fromX: number, fromY: number, rng: Rng): void {
-  a.state = 'flee';
-  const ang = Math.atan2(a.y - fromY, a.x - fromX) + rng.range(-0.5, 0.5);
-  a.fleeX = a.x + Math.cos(ang) * 28;
-  a.fleeY = a.y + Math.sin(ang) * 28;
-  a.path = [];
-  a.repath = 0;
-}
-
-/** Team members shoot at predators according to the rules of engagement. Returns true if busy fighting. */
-function combat(state: GameState, m: Mission, c: Colonist, dt: number, ev: SimEvents, rng: Rng): boolean {
-  c.fireCd = Math.max(0, c.fireCd - dt);
-  let best: Animal | null = null;
-  let bd = 12;
-  for (const a of state.animals) {
-    if (a.mission !== m.id || a.state === 'dead' || a.state === 'flee') continue;
-    const d = Math.hypot(a.x - c.x, a.y - c.y);
-    if (d < bd) {
-      bd = d;
-      best = a;
-    }
-  }
-  if (!best) return false;
-  const threatened = best.state === 'charge' || best.state === 'attack';
-  const shoot = m.roe === 'free' || (m.roe === 'defend' && (threatened || bd < 6)) || (m.roe === 'avoid' && best.target === c.id && bd < 3);
-  if (!shoot) return false;
-  c.moving = false;
-  c.facing = best.x >= c.x ? 1 : -1;
-  if (c.fireCd <= 0) {
-    c.fireCd = 0.7 + rng.next() * 0.5;
-    const hitChance = Math.min(0.9, 0.22 + c.skills.shooting * 0.035 - (best.state === 'charge' ? 0.08 : 0) - bd * 0.01);
-    const hit = rng.chance(hitChance);
-    if (hit) best.hp -= 9 + c.skills.shooting * 1.1;
-    if (m.contact) ev.shot?.(c.x, c.y, best.x, best.y, hit);
-    if (rng.chance(0.06) && m.contact) ev.bubble({ kind: 'colonist', id: c.id }, rng.pick(['Contact! Open fire!', 'Keep it off them!', 'Hit it! Hit it!']), 'bad');
-  }
-  return true;
-}
-
-void buildingById;

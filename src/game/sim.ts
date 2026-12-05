@@ -9,7 +9,11 @@ import {
 import { idx, inBounds, refreshTile, V } from './world';
 import { blocksFn, type Mission } from './state';
 import type { Rng } from './rng';
-import { missionColonist, updateMissions } from './missions';
+import { missionAnimalNews, missionColonist, updateMissions } from './missions';
+import { colonistCombat, hostilesNear, shotHooks, turretCombat } from './combat';
+import { clanEvent, expireDecisions, inTerritory, onNaviShot, onNewDayClan, populateClan, raidOn, updateClan, updatePatients } from './navi';
+import { ANIMALS, hooks, populateWildlife, replenishWildlife, updateAnimals } from './wildlife';
+import type { Animal, Decision } from './state';
 
 export interface SimEvents {
   bubble(target: Target, text: string, tone?: Tone): void;
@@ -18,10 +22,54 @@ export interface SimEvents {
   request?(m: Mission): void;
   /** A gunshot, for tracer effects. Coordinates in tiles. */
   shot?(x1: number, y1: number, x2: number, y2: number, hit: boolean): void;
+  /** A Na'vi arrow, for effects. */
+  arrow?(x1: number, y1: number, x2: number, y2: number, hit: boolean): void;
+  /** A trade offer or plea for help that needs an answer. */
+  decision?(d: Decision): void;
+}
+
+let curState: GameState | null = null;
+let curEv: SimEvents | null = null;
+let hooksInstalled = false;
+
+function installHooks(): void {
+  if (hooksInstalled) return;
+  hooksInstalled = true;
+  const baseNews = (a: Animal, text: string, tone: Tone, c?: Colonist) => {
+    const st = curState!, ev = curEv!;
+    const key = `animalnews${a.pack || a.id}`;
+    if ((st.flags[key] ?? 0) > st.time) return;
+    st.flags[key] = st.time + 240;
+    addLog(st, ev, text, tone, c ? { kind: 'colonist', id: c.id } : undefined);
+  };
+  hooks.onCharge = (a, c) => {
+    const st = curState!, ev = curEv!;
+    if (a.mission >= 0 || c.mission >= 0) return missionAnimalNews(st, ev, a, 'charge', c);
+    ev.bubble({ kind: 'colonist', id: c.id }, a.kind === 'viperwolf' ? 'Viperwolves!' : a.kind === 'hammerhead' ? 'Hammerhead! Move!' : 'Thanator! Run!', 'bad');
+    baseNews(a, `${ANIMALS[a.kind].name}${a.kind === 'viperwolf' ? ' pack' : ''} attacking ${c.name.split(' ')[0]} near the outpost!`, 'bad', c);
+    c.needCheckAt = 0;
+  };
+  hooks.onAttack = (a, c) => {
+    if (a.mission >= 0 || c.mission >= 0) return missionAnimalNews(curState!, curEv!, a, 'attack', c);
+    curEv!.bubble({ kind: 'colonist', id: c.id }, 'Aaargh!', 'bad');
+  };
+  hooks.onKill = (a, c) => {
+    if (a.mission >= 0 || c.mission >= 0) missionAnimalNews(curState!, curEv!, a, 'kill', c);
+  };
+  hooks.onFlee = (a) => {
+    if (a.mission >= 0) missionAnimalNews(curState!, curEv!, a, 'flee', null);
+  };
+  hooks.onDeath = (a) => {
+    const st = curState!, ev = curEv!;
+    if (a.mission >= 0) missionAnimalNews(st, ev, a, 'death', null);
+    else baseNews(a, `A ${ANIMALS[a.kind].name.toLowerCase()} was killed${inTerritory(st, a.x, a.y) ? ' in clan territory' : ''}.`, 'info');
+    if (inTerritory(st, a.x, a.y)) clanEvent(st, ev, `hunt${a.kind}`, a.kind === 'thanator' ? 'A sacred great predator was killed by the strangers' : `The strangers killed a ${a.kind} in their forest`, a.kind === 'thanator' ? -4 : -1.5);
+  };
+  shotHooks.onNaviHit = (n, killed, by) => onNaviShot(curState!, n, killed, by, curEv!);
 }
 
 const PRIORITY: Record<TaskKind, number> = {
-  flee: 6, filter: 5, eat: 4, sleep: 3, disembark: 3, work: 2, build: 2, cut: 2, relax: 1, wander: 0, board: 7, mission: 7,
+  flee: 6, filter: 5, eat: 4, sleep: 3, disembark: 3, work: 2, build: 2, cut: 2, relax: 1, wander: 0, board: 7, mission: 7, heal: 4.5, shelter: 6.5,
 };
 
 /** The workshop stops making filters once this many are in stock, to save steel. */
@@ -52,6 +100,14 @@ export function advance(state: GameState, realDt: number, ev: SimEvents): void {
   if (state.paused) return;
   let gm = Math.min(realDt, 0.25) * GAME_MIN_PER_SEC * state.speed;
   const rng = rngOf(state);
+  curState = state;
+  curEv = ev;
+  installHooks();
+  if (!state.flags.populated) {
+    state.flags.populated = 1;
+    populateWildlife(state, rng);
+    populateClan(state, rng);
+  }
   while (gm > 1e-6) {
     const dt = Math.min(gm, 0.25);
     step(state, dt, ev, rng);
@@ -64,10 +120,18 @@ export function advance(state: GameState, realDt: number, ev: SimEvents): void {
 function step(state: GameState, dt: number, ev: SimEvents, rng: Rng): void {
   const before = state.time;
   state.time += dt;
-  if (day(before) !== day(state.time)) onNewDay(state, ev);
+  if (day(before) !== day(state.time)) onNewDay(state, ev, rng);
 
   updateAircraft(state, dt, ev, rng);
   updateMissions(state, dt, ev, rng);
+  updateAnimals(state, dt, ev, rng);
+  updateClan(state, dt, ev, rng);
+  updatePatients(state, dt, ev, rng);
+  turretCombat(state, dt, ev, rng);
+  if ((state.flags.nextDecisionCheck ?? 0) <= state.time) {
+    state.flags.nextDecisionCheck = state.time + 5;
+    expireDecisions(state, ev);
+  }
   updatePower(state, dt);
   updateAir(state, dt, ev);
 
@@ -82,15 +146,17 @@ function step(state: GameState, dt: number, ev: SimEvents, rng: Rng): void {
 
 /* ------------------------------------------------------------------ days */
 
-function onNewDay(state: GameState, ev: SimEvents): void {
+function onNewDay(state: GameState, ev: SimEvents, rng: Rng): void {
   const d = day(state.time);
   addLog(state, ev, `Day ${d} begins.`, 'info');
+  onNewDayClan(state, ev, rng);
+  replenishWildlife(state, rng);
   state.flags.autosaveDue = 1;
   if (d === state.nextSupplyDay - 1) addLog(state, ev, `${FLAVOR.shuttle} due tomorrow with supplies.`, 'info');
   if (d >= state.nextSupplyDay) {
     const freeBeds = countBeds(state) - alive(state).length;
     const passengers = Math.max(0, Math.min(2, freeBeds));
-    launchShuttle(state, { steel: 120, food: 60, filters: 30, timber: 0 }, passengers);
+    launchShuttle(state, { steel: 120, food: 60, filters: 30, timber: 0, medicine: 10 }, passengers);
     state.nextSupplyDay += SUPPLY_INTERVAL_DAYS;
     addLog(state, ev, `${FLAVOR.shuttle} inbound with supplies${passengers ? ` and ${passengers} new colonist${passengers > 1 ? 's' : ''}` : ''}.`, 'good');
   }
@@ -263,7 +329,20 @@ function workSkill(key: string, state: GameState): Skill {
   if (key === 'construction') return 'construction';
   if (key === 'forestry') return 'forestry';
   const b = buildingById(state, Number(key.slice(2)));
-  return b?.def === 'hydroponics' ? 'botany' : 'crafting';
+  return b?.def === 'hydroponics' ? 'botany' : b?.def === 'medbay' ? 'medicine' : 'crafting';
+}
+
+function patientsAt(state: GameState, b: Building): number {
+  return state.colonists.filter((c) => !c.dead && c.task?.kind === 'heal' && c.task.target === b.id).length +
+    state.navi.filter((n) => n.activity === 'patient').length;
+}
+
+function medicAt(state: GameState, b: Building): Colonist | undefined {
+  return state.colonists.find((c) => !c.dead && c.task?.kind === 'work' && c.task.target === b.id && c.task.stage === 'act');
+}
+
+function nearestSealed(state: GameState, c: Colonist): Building[] {
+  return nearestBuilding(state, c, (b) => !!BUILDINGS[b.def].sealed).slice(0, 3);
 }
 
 export function workplaceGroups(state: GameState): { key: string; n: number }[] {
@@ -427,6 +506,30 @@ function breathable(state: GameState, c: Colonist): boolean {
 function urgentTask(state: GameState, c: Colonist, rng: Rng): boolean {
   const cur = c.task ? PRIORITY[c.task.kind] : -1;
   const outside = !breathable(state, c);
+  // Raids: civilians shelter, Security moves to defend.
+  if (raidOn(state) && cur < PRIORITY.shelter) {
+    if (c.dept === 'sec') {
+      const raider = state.navi.find((n) => !n.dead && n.activity === 'raid');
+      if (raider) {
+        const wd = state.world;
+        const tx = Math.floor(c.x + (raider.x - c.x) * 0.55), ty = Math.floor(c.y + (raider.y - c.y) * 0.55);
+        if (inBounds(wd, tx, ty) && startTask(state, c, 'shelter', -1, neighbourTiles(state, idx(wd.w, tx, ty)), 'Defending the outpost')) return true;
+      }
+    } else if (!c.indoor) {
+      for (const b of nearestSealed(state, c)) if (startTask(state, c, 'shelter', b.id, approachTiles(state, b, true), 'Sheltering from the raid')) return true;
+    }
+  }
+  // Predators charging: non-combatants run for cover.
+  if (c.dept !== 'sec' && !c.indoor && cur < PRIORITY.shelter && hostilesNear(state, c.x, c.y, 9).some((h) => h.h.kind === 'animal' && h.h.a.target === c.id)) {
+    for (const b of nearestSealed(state, c)) if (startTask(state, c, 'shelter', b.id, approachTiles(state, b, true), 'Running for cover')) return true;
+  }
+  // Serious wounds: to the med bay.
+  if (c.injury > 30 && cur < PRIORITY.heal) {
+    for (const b of nearestBuilding(state, c, (b) => b.def === 'medbay')) {
+      if (patientsAt(state, b) >= (BUILDINGS.medbay.patientBeds ?? 2)) continue;
+      if (startTask(state, c, 'heal', b.id, approachTiles(state, b, true), 'Being treated in the med bay')) return true;
+    }
+  }
   if (c.filter < 25 && state.res.filters >= 1 && cur < PRIORITY.filter && (outside || c.filter < 10)) {
     for (const b of nearestBuilding(state, c, (b) => !!BUILDINGS[b.def].storage).slice(0, 3))
       if (startTask(state, c, 'filter', b.id, approachTiles(state, b, true), 'Swapping exopack filter')) {
@@ -506,13 +609,23 @@ function cutTask(state: GameState, c: Colonist): boolean {
 }
 
 function relaxTask(state: GameState, c: Colonist, rng: Rng): boolean {
-  if (rng.chance(0.5)) {
+  // After dark, people stay inside rather than wandering the clearing.
+  const dark = sunlight(state.time) < 0.35;
+  if (dark || rng.chance(0.5)) {
     const homes = nearestBuilding(state, c, (b) => b.def === 'habitat');
     for (const b of homes.slice(0, 2)) {
       const arr = [...approachTiles(state, b, true)];
       if (arr.length && startTask(state, c, 'relax', b.id, new Set([arr[Math.floor(rng.next() * arr.length)]]), 'Relaxing'))
         return true;
     }
+  }
+  if (dark) {
+    for (const b of nearestBuilding(state, c, (b) => !!BUILDINGS[b.def].sealed).slice(0, 2)) {
+      const arr = [...approachTiles(state, b, true)];
+      if (arr.length && startTask(state, c, 'relax', b.id, new Set([arr[Math.floor(rng.next() * arr.length)]]), 'Relaxing'))
+        return true;
+    }
+    return false;
   }
   return wanderTask(state, c, rng);
 }
@@ -544,10 +657,12 @@ function workTask(state: GameState, c: Colonist, rng: Rng): boolean {
         if (rng.chance(0.3)) ev_bubble(c, 'Workshop’s out of steel.', 'warn');
       } else if (b.def === 'workshop' && state.res.filters >= FILTER_TARGET) {
         // Stockpile full: help out elsewhere.
+      } else if (b.def === 'medbay' && patientsAt(state, b) === 0) {
+        // No patients: help out elsewhere.
       } else {
         const arr = [...approachTiles(state, b, true)];
         const pick = new Set([arr[Math.floor(rng.next() * arr.length)]]);
-        const label = b.def === 'hydroponics' ? 'Tending hydroponics' : 'Making exopack filters';
+        const label = b.def === 'hydroponics' ? 'Tending hydroponics' : b.def === 'medbay' ? 'Treating patients' : 'Making exopack filters';
         if (startTask(state, c, 'work', b.id, pick, label)) return true;
       }
     }
@@ -709,7 +824,21 @@ function updateColonist(state: GameState, c: Colonist, dt: number, ev: SimEvents
       state.flags[`starve${c.id}`] = state.time + 240;
       ev_bubble(c, 'So hungry…', 'bad');
     }
-  } else c.health = Math.min(100, c.health + dt * 0.03);
+  } else c.health = Math.min(100 - c.injury * 0.6, Math.max(c.health, c.health + dt * 0.03));
+  // Wounds heal slowly on their own and much faster in a med bay with a medic.
+  if (c.injury > 0) {
+    let rate = 0.6 / 60;
+    if (c.task?.kind === 'heal' && c.task.stage === 'act') {
+      const mb = buildingById(state, c.task.target);
+      const medic = mb ? medicAt(state, mb) : undefined;
+      if (medic) {
+        rate = (6.5 * (0.5 + medic.skills.medicine * 0.06)) / 60;
+        if (state.res.medicine > 0) state.res.medicine = Math.max(0, state.res.medicine - (rate * dt) / 12);
+        else rate *= 0.5;
+      } else rate = 1.5 / 60;
+    }
+    c.injury = Math.max(0, c.injury - rate * dt);
+  }
   if (c.health <= 0) {
     die(state, c, c.suffocating ? 'suffocation' : 'starvation', ev);
     return;
@@ -723,6 +852,8 @@ function updateColonist(state: GameState, c: Colonist, dt: number, ev: SimEvents
     missionColonist(state, c, dt, ev, rng);
     return;
   }
+  // Fight back if something dangerous is close.
+  if (colonistCombat(state, c, dt, ev, rng, null)) return;
   if (c.mood < 15 && state.time > c.breakdownUntil + 720 && rng.chance(dt * 0.002)) {
     c.breakdownUntil = state.time + 180;
     c.task = null;
@@ -807,6 +938,12 @@ function updateColonist(state: GameState, c: Colonist, dt: number, ev: SimEvents
     case 'flee':
       if (t.timer >= 20 || state.res.filters >= 1) c.task = null;
       break;
+    case 'shelter':
+      if ((!raidOn(state) && t.timer >= 10) || t.timer >= 90 || (t.label === 'Defending the outpost' && t.timer >= 8)) c.task = null;
+      break;
+    case 'heal':
+      if (c.injury < 5 || t.timer > 18 * 60) c.task = null;
+      break;
     case 'work': {
       const b = buildingById(state, t.target);
       if (!b || !b.built || !b.powered || c.workplace !== `b:${b.id}` || !workWindow(c, hourOf(state.time))) {
@@ -815,6 +952,11 @@ function updateColonist(state: GameState, c: Colonist, dt: number, ev: SimEvents
       }
       if (b.def === 'hydroponics') {
         if (state.res.food < STORAGE_CAP.food) state.res.food += ((dt * 0.6) / 60) * workSpeed(c, 'botany') * traitMul(c, 'botany');
+      } else if (b.def === 'medbay') {
+        if (patientsAt(state, b) === 0) {
+          c.task = null;
+          break;
+        }
       } else if (b.def === 'workshop') {
         if (state.res.steel >= 1 && state.res.filters < FILTER_TARGET) {
           b.prod += dt * workSpeed(c, 'crafting');
@@ -874,6 +1016,7 @@ function updateColonist(state: GameState, c: Colonist, dt: number, ev: SimEvents
       if (t.timer >= 30 / workSpeed(c, 'forestry')) {
         wd.veg[i] = V.None;
         wd.marks[i] = 0;
+        state.flags.treesCut = (state.flags.treesCut ?? 0) + 1;
         refreshTile(wd, i, blocksFn(state));
         state.res.timber = Math.min(STORAGE_CAP.timber, state.res.timber + 5);
         c.task = null;
@@ -908,6 +1051,15 @@ export function computeAlerts(state: GameState): Alert[] {
         break;
       }
     }
+  if (raidOn(state)) out.push({ id: 'raid', text: 'RAID: Na\'vi warriors in the outpost', tone: 'bad' });
+  for (const a of state.animals)
+    if (a.mission < 0 && (a.state === 'charge' || a.state === 'attack')) {
+      out.push({ id: `wild${a.pack || a.id}`, text: `${ANIMALS[a.kind].name}${a.kind === 'viperwolf' ? 's' : ''} attacking!`, tone: 'bad', target: a.target >= 0 ? { kind: 'colonist', id: a.target } : undefined });
+      break;
+    }
+  for (const d of state.decisions) out.push({ id: `dec${d.id}`, text: d.title, tone: 'info' });
+  const hurt = people.filter((c) => c.injury > 30).length;
+  if (hurt && !state.buildings.some((b) => b.def === 'medbay' && b.built)) out.push({ id: 'hurt', text: `${hurt} badly injured, no med bay`, tone: 'warn' });
   for (const m of state.missions) {
     if (m.status === 'proposed') out.push({ id: `req${m.id}`, text: 'Mission request waiting', tone: 'info' });
     else if (['outbound', 'onsite', 'extract'].includes(m.status) && !m.contact) out.push({ id: `silent${m.id}`, text: 'Field team out of contact', tone: 'warn' });

@@ -18,6 +18,7 @@ async function boot() {
     resolution: Math.min(2, window.devicePixelRatio || 1),
     autoDensity: true,
     powerPreference: 'high-performance',
+    preference: 'webgl',
   });
   document.getElementById('game')!.appendChild(app.canvas);
 
@@ -29,7 +30,9 @@ async function boot() {
     bubble: (t: Target, text: string, tone?: 'info' | 'good' | 'warn' | 'bad') => view.bubble(t, text, tone),
     logged: (e: import('./game/state').LogEntry, pause: boolean) => hud.onLog(e, pause),
     request: (m) => hud.onRequest(m),
+    decision: (d) => hud.onDecision(d),
     shot: (x1, y1, x2, y2, hit) => view.shot(x1, y1, x2, y2, hit),
+    arrow: (x1, y1, x2, y2, hit) => view.arrow(x1, y1, x2, y2, hit),
   };
 
   const api: GameApi = {
@@ -40,8 +43,9 @@ async function boot() {
     input: null as unknown as Input,
     events,
     follow: null,
-    newColony() {
+    newColony(teller = 'planet') {
       state = newGame(Math.floor(Math.random() * 1e9));
+      state.storyteller = teller;
       view.setState(state);
       hud.reset();
       saveGame(state);
@@ -76,6 +80,12 @@ async function boot() {
           const d = BUILDINGS[b.def];
           view.cam.x = (b.x + d.w / 2) * TILE;
           view.cam.y = (b.y + d.h / 2) * TILE;
+        }
+      } else if (t.kind === 'navi' || t.kind === 'animal') {
+        const e = t.kind === 'navi' ? state.navi.find((n) => n.id === t.id) : state.animals.find((a) => a.id === t.id);
+        if (e) {
+          view.cam.x = e.x * TILE;
+          view.cam.y = e.y * TILE;
         }
       } else {
         view.cam.x = (t.x + 0.5) * TILE;

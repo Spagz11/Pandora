@@ -11,6 +11,9 @@ import {
   type Building, type Colonist, type GameState, type LogEntry, type Mission, type Roe, type Target,
 } from '../game/state';
 import { idx, TERRAIN_NAMES, V, VEG_NAMES } from '../game/world';
+import { canAccept, clanStage, decisionById, resolveDecision, ROLE_NAMES } from '../game/navi';
+import { ANIMALS } from '../game/wildlife';
+import type { Decision, Storyteller } from '../game/state';
 import type { Input } from '../render/input';
 import type { View } from '../render/view';
 
@@ -20,14 +23,14 @@ export interface GameApi {
   input: Input;
   events: SimEvents;
   follow: number | null;
-  newColony(): void;
+  newColony(teller?: Storyteller): void;
   save(): boolean;
   load(): boolean;
   hasSave(): boolean;
   centerOn(t: Target): void;
 }
 
-type Tab = 'build' | 'jobs' | 'missions' | 'colonists' | 'log' | 'menu';
+type Tab = 'build' | 'jobs' | 'missions' | 'navi' | 'colonists' | 'log' | 'menu';
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
 
@@ -85,6 +88,7 @@ export class Hud {
         <button data-act="tab:build">Build</button>
         <button data-act="tab:jobs">Jobs</button>
         <button data-act="tab:missions">Missions<span class="badge" id="h-badge"></span></button>
+        <button data-act="tab:navi">Na'vi</button>
         <button data-act="tab:colonists">Colonists</button>
         <button data-act="tab:log">Log</button>
         <button data-act="tab:menu">Menu</button>
@@ -130,7 +134,12 @@ export class Hud {
         <div class="title-sub">A colony on a living world</div>
         <div class="title-btns">
           ${has ? '<button class="primary" data-act="title-continue">Continue colony</button>' : ''}
-          <button class="${has ? '' : 'primary'}" data-act="title-new">New colony</button>
+        </div>
+        <div class="tellers">
+          <div class="tl-head">New colony: choose a storyteller</div>
+          <button data-act="title-new:frontier"><b>The Frontier</b><small>Gentle. Long quiet stretches to build.</small></button>
+          <button class="${has ? '' : 'primary'}" data-act="title-new:planet"><b>The Planet</b><small>Balanced. Pandora pushes back as hard as you push.</small></button>
+          <button data-act="title-new:reckoning"><b>The Reckoning</b><small>Harsh. Bold predators, quick tempers.</small></button>
         </div>
         <div class="title-hint">Drag to pan · pinch to zoom · tap to inspect</div>
       </div>`, true);
@@ -154,6 +163,10 @@ export class Hud {
     this.el['h-toast'].classList.add('show');
     clearTimeout(this.toastTimer);
     if (!paused) this.toastTimer = window.setTimeout(() => this.el['h-toast'].classList.remove('show'), action ? 9000 : 4500);
+  }
+
+  onDecision(d: Decision): void {
+    this.toast(d.title, 'info', false, `<button class="primary" data-act="tab:missions">Review</button>`);
   }
 
   onRequest(m: Mission): void {
@@ -260,11 +273,30 @@ export class Hud {
       case 'slots':
         this.changeSlots(a1 === 'b' ? `b:${a2}` : a1, el.dataset.delta === '+' ? 1 : -1);
         break;
+      case 'dec': {
+        const d = decisionById(st, Number(a1));
+        if (!d) break;
+        const err = resolveDecision(st, d, a2 === 'yes', this.api.events);
+        if (err) this.toast(err, 'warn');
+        this.renderDrawer(true);
+        break;
+      }
       case 'sel': {
-        const t: Target = a1 === 'c' ? { kind: 'colonist', id: Number(a2) } : { kind: 'building', id: Number(a2) };
+        const t: Target =
+          a1 === 'c' ? { kind: 'colonist', id: Number(a2) } : a1 === 'n' ? { kind: 'navi', id: Number(a2) } : a1 === 'a' ? { kind: 'animal', id: Number(a2) } : { kind: 'building', id: Number(a2) };
         this.select(t);
         this.api.centerOn(t);
         if (this.tab !== 'log') this.closeDrawer();
+        break;
+      }
+      case 'clanshow': {
+        const c = st.clan;
+        if (c) {
+          this.api.view.cam.x = c.villageX * TILE;
+          this.api.view.cam.y = c.villageY * TILE;
+          this.api.view.cam.zoom = 0.7;
+          this.closeDrawer();
+        }
         break;
       }
       case 'follow':
@@ -340,7 +372,7 @@ export class Hud {
         break;
       case 'title-new':
         this.hideTitle();
-        this.api.newColony();
+        this.api.newColony((a1 as Storyteller) || 'planet');
         break;
     }
   };
@@ -453,7 +485,7 @@ export class Hud {
 
   private renderDrawer(force = false): void {
     if (!this.tab) return;
-    const titles: Record<Tab, string> = { build: 'Build', jobs: 'Jobs', missions: 'Missions', colonists: 'Colonists', log: 'Colony log', menu: 'Menu' };
+    const titles: Record<Tab, string> = { build: 'Build', jobs: 'Jobs', missions: 'Missions', navi: "Na'vi relations", colonists: 'Colonists', log: 'Colony log', menu: 'Menu' };
     this.set('h-dtitle', titles[this.tab]);
     let html = '';
     switch (this.tab) {
@@ -465,6 +497,9 @@ export class Hud {
         break;
       case 'missions':
         html = this.review !== null ? this.reviewHtml() : this.missionsHtml();
+        break;
+      case 'navi':
+        html = this.naviHtml();
         break;
       case 'colonists':
         html = this.colonistsHtml();
@@ -739,6 +774,14 @@ export class Hud {
     const reqs = pendingRequests(st);
     const act = activeMission(st);
     if (act) html += this.activeMissionHtml(act);
+    for (const d of st.decisions) {
+      const left = Math.max(0, d.expires - st.time);
+      const err = canAccept(st, d);
+      const fmt = (r: Partial<Record<string, number>>) => Object.entries(r).map(([k, v]) => `${v} ${k}`).join(', ') || 'nothing';
+      html += `<div class="mcard dec"><div><b>${esc(d.title)}</b><small>${Math.floor(left / 60)}h ${String(Math.floor(left % 60)).padStart(2, '0')}m to answer${
+        d.kind === 'trade' ? ` · you give ${fmt(d.give)} · you get ${fmt(d.get)}` : ''}</small><p>${esc(d.text)}</p>${err ? `<p class="bad">${esc(err)}</p>` : ''}</div>
+        <div class="mbtns"><button data-act="dec:${d.id}:no">${d.kind === 'aid' ? 'Turn away' : 'Decline'}</button><button class="primary" data-act="dec:${d.id}:yes" ${err ? 'disabled' : ''}>${d.kind === 'aid' ? 'Treat them' : 'Accept'}</button></div></div>`;
+    }
     html += `<div class="rv-sec">Requests</div>`;
     if (reqs.length)
       html += reqs
@@ -806,7 +849,9 @@ export class Hud {
     } else if (sel.kind === 'building') {
       const b = buildingById(this.st, sel.id);
       if (b) html = this.buildingInspector(b);
-    } else html = this.tileInspector(sel.x, sel.y);
+    } else if (sel.kind === 'navi') html = this.naviInspector(sel.id);
+    else if (sel.kind === 'animal') html = this.animalInspector(sel.id);
+    else html = this.tileInspector(sel.x, sel.y);
     if (!html) {
       this.api.view.selected = null;
       box.classList.remove('show');
@@ -814,6 +859,64 @@ export class Hud {
     }
     box.classList.add('show');
     this.set('h-insp', html, force);
+  }
+
+  private naviHtml(): string {
+    const st = this.st;
+    const c = st.clan;
+    if (!c) return '<p class="muted">No clans nearby.</p>';
+    const stg = clanStage(c);
+    const village = st.pois.find((p) => p.kind === 'village');
+    const pct = Math.round((c.attitude + 100) / 2);
+    const notables = st.navi.filter((n) => n.notable);
+    const fighters = st.navi.filter((n) => !n.dead && (n.role === 'warrior' || n.role === 'warleader' || n.role === 'hunter')).length;
+    const people = st.colonists.filter((x) => !x.dead);
+    const stance = (v: number) => (v > 30 ? 'Sympathizer' : v < -30 ? 'Hardliner' : 'Neutral');
+    const counts = { Sympathizer: 0, Neutral: 0, Hardliner: 0 } as Record<string, number>;
+    for (const p of people) counts[stance(p.stance)]++;
+    let html = `<div class="clan">
+      <div class="ah"><div><b>The ${esc(c.name)} clan</b><small>${village?.discovered ? `Village marked on the map · ${st.navi.filter((n) => !n.dead).length} people, ${fighters} who can fight` : 'Village location unknown. Scouting may find it.'}</small></div>
+      ${village?.discovered ? `<div class="mbtns"><button data-act="clanshow">Show</button></div>` : ''}</div>
+      <div class="stage ${stg.id}"><b>${esc(stg.label)}</b><span>${esc(stg.desc)}</span></div>
+      ${c.aware ? `<div class="attbar"><span>Hostile</span><div class="bar wide"><i style="width:${pct}%"></i><em style="left:50%"></em></div><span>Friendly</span></div>
+      <p class="muted small">Attitude ${c.attitude > 0 ? '+' : ''}${c.attitude.toFixed(0)}. Clearing jungle, flights over their land, trespassing and taking sacred plants anger them. Gifts, trade and helping their wounded win them over. Grudges fade with time.</p>` : ''}
+      </div>`;
+    if (c.memories.length) {
+      html += `<div class="rv-sec">What they remember</div><div class="feed">${[...c.memories].reverse().slice(0, 12).map((m) => `<div class="${m.delta >= 0 ? 'good' : 'bad'}"><span class="lt">Day ${day(m.time)}</span>${esc(m.text)} <b>${m.delta > 0 ? '+' : ''}${m.delta}</b></div>`).join('')}</div>`;
+    }
+    if (c.contacted && notables.length) {
+      html += `<div class="rv-sec">Notable people</div><div class="chips">${notables.map((n) => `<span class="chip" data-act="sel:n:${n.id}">${esc(n.name)} · ${esc(ROLE_NAMES[n.role])}${n.dead ? ' †' : ''}</span>`).join('')}</div>`;
+    } else if (c.aware) html += `<p class="muted small">Make peaceful contact (a Contact mission or helping their wounded) to learn who leads the clan.</p>`;
+    html += `<div class="rv-sec">Colonist stances</div><p class="small">${counts.Sympathizer} sympathizers · ${counts.Neutral} neutral · ${counts.Hardliner} hardliners</p>`;
+    return html;
+  }
+
+  private naviInspector(id: number): string {
+    const n = this.st.navi.find((x) => x.id === id);
+    if (!n) return '';
+    const c = this.st.clan;
+    const known = c?.contacted || n.notable === false;
+    const act: Record<string, string> = {
+      home: 'At the village', hunt: 'Hunting', gather: 'Gathering', watch: 'Watching the outpost', raid: 'Raiding!', trade: 'Trading',
+      visit: 'Seeking help', flee: 'Withdrawing', patient: 'Recovering in the med bay',
+    };
+    return `
+      <div class="ih" style="--dept:#4a86c4"><div><b>${esc(known ? n.name : 'Unknown Na’vi')}</b><small>${esc(ROLE_NAMES[n.role])} of the ${esc(c?.name ?? '')} clan</small></div><button class="x" data-act="close-insp" aria-label="Close">×</button></div>
+      <div class="ia">${n.dead ? 'Dead' : esc(act[n.activity] ?? n.activity)}</div>
+      ${n.dead ? '' : `<div class="needs"><label>Health</label>${bar((n.hp / 80) * 100)}</div>`}
+      <p class="desc">Three metres tall, fast, and at home in the forest. ${c ? esc(clanStage(c).desc) : ''}</p>`;
+  }
+
+  private animalInspector(id: number): string {
+    const a = this.st.animals.find((x) => x.id === id);
+    if (!a) return '';
+    const s = ANIMALS[a.kind];
+    const act: Record<string, string> = { roam: 'Roaming', rest: 'Resting', stalk: 'Stalking prey', charge: 'Charging!', attack: 'Attacking!', flee: 'Fleeing', dead: 'Dead' };
+    return `
+      <div class="ih" style="--dept:#8a5a3a"><div><b>${esc(s.name)}</b><small>${a.mission >= 0 ? 'Hunting the field team' : 'Wild'}</small></div><button class="x" data-act="close-insp" aria-label="Close">×</button></div>
+      <div class="ia">${esc(act[a.state] ?? a.state)}</div>
+      ${a.state === 'dead' ? '' : `<div class="needs"><label>Health</label>${bar((a.hp / s.hp) * 100)}</div>`}
+      <p class="desc">${esc(s.desc)}</p>`;
   }
 
   private colonistInspector(c: Colonist): string {
@@ -833,9 +936,11 @@ export class Hud {
         <label>Rest</label>${bar(c.rest)}
         <label>${breathingOk ? 'Air' : 'Filter'}</label>${bar(breathingOk ? 100 : c.filter)}
         <label>Health</label>${bar(c.health)}
+        ${c.injury > 3 ? `<label>Wounds</label><div class="bar"><i class="low" style="width:${Math.round(c.injury)}%"></i></div>` : ''}
         <label>Mood</label>${bar(c.mood)}
       </div>`}
       <div class="kv"><span>Job</span><b>${esc(wp)}</b></div>
+      ${st.clan?.aware ? `<div class="kv"><span>View of the Na'vi</span><b>${c.stance > 30 ? 'Sympathizer' : c.stance < -30 ? 'Hardliner' : 'Neutral'}</b></div>` : ''}
       <div class="kv"><span>Skills</span><b>${top.map((s) => `${s} ${c.skills[s]}`).join(' · ')}</b></div>
       <div class="chips">${c.traits.map((t) => `<span class="chip trait" title="${esc(TRAITS[t].desc)}">${esc(TRAITS[t].name)}</span>`).join('')}</div>
       ${c.memories.length ? `<div class="mem">${c.memories.map((m) => `<span class="${m.mood < 0 ? 'bad' : 'good'}">${esc(m.text)} ${m.mood > 0 ? '+' : ''}${m.mood}</span>`).join('')}</div>` : ''}
@@ -916,6 +1021,7 @@ export class Hud {
     this.el['h-badge'].textContent = reqs ? String(reqs) : '';
     this.el['h-badge'].classList.toggle('show', reqs > 0);
     this.api.view.showRadio = this.tab === 'missions' || (!!activeMission(st) && this.api.view.cam.zoom < 0.45);
+    this.api.view.showTerritory = this.tab === 'navi';
     this.el['h-day'].textContent = `Day ${day(st.time)}`;
     this.el['h-time'].textContent = clockString(st.time);
     const sun = sunlight(st.time);
@@ -935,6 +1041,7 @@ export class Hud {
       chip('fil', 'Filters', `${Math.floor(st.res.filters)}`, st.res.filters < pop * 1.5 ? 'warn' : ''),
       chip('steel', 'Steel', `${Math.floor(st.res.steel)}`),
       chip('timber', 'Wood', `${Math.floor(st.res.timber)}`),
+      chip('med', 'Meds', `${Math.floor(st.res.medicine)}`),
       chip('pop', 'Crew', `${pop}/${countBeds(st)}`, countBeds(st) < pop ? 'warn' : ''),
     ].join(''));
   }
@@ -943,7 +1050,7 @@ export class Hud {
     const alerts = computeAlerts(this.st);
     this.set('h-alerts', alerts
       .map((a) => {
-        const act = a.id.startsWith('req') ? `data-act="rv:open:${a.id.slice(3)}"` : a.id.startsWith('silent') ? 'data-act="tab:missions"' : a.target && a.target.kind !== 'tile' ? `data-act="sel:${a.target.kind[0]}:${a.target.id}"` : '';
+        const act = a.id.startsWith('req') ? `data-act="rv:open:${a.id.slice(3)}"` : a.id.startsWith('silent') || a.id.startsWith('dec') ? 'data-act="tab:missions"' : a.target && a.target.kind !== 'tile' ? `data-act="sel:${a.target.kind[0]}:${a.target.id}"` : '';
         return `<div class="al ${a.tone}" ${act}>${esc(a.text)}</div>`;
       })
       .join(''));
