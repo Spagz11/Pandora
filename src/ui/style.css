@@ -246,3 +246,11 @@ button.x { padding: 2px 10px; font-size: 20px; line-height: 1; border: none; bac
 .attbar .bar.wide em { position: absolute; top: -2px; bottom: -2px; width: 1px; background: rgba(255,255,255,0.4); }
 .mcard.dec { border-color: rgba(127, 208, 255, 0.5); }
 .tabbar button { padding: 7px 9px; }
+.title { background: radial-gradient(ellipse at center, rgba(8, 30, 40, 0.7), rgba(3, 8, 12, 0.96)); z-index: 5; }
+@media (max-height: 460px) {
+  .title-name { font-size: 40px; }
+  .title-sub { margin: 2px 0 8px; }
+  .tellers { margin-top: 8px; gap: 4px; }
+  .tellers button { padding: 6px 12px; }
+  .title-hint { margin-top: 8px; }
+}
